@@ -39,6 +39,12 @@ MewVoice is a community toolset for creating and managing custom cat voice packs
 - [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/) (for the worker)
 - [Rust + Tauri CLI](https://tauri.app/start/prerequisites/) (for the desktop app)
 
+### Run all checks and tests
+```bash
+node scripts/test-all.js
+node scripts/test-all.js --suite worker   # client | desktop | worker | cargo | all
+```
+
 ### Web client
 ```bash
 cd client
