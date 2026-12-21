@@ -1,0 +1,320 @@
+name: 'nexusmods'
+
+# Uploads the desktop installers of a published GitHub Release to NexusMods
+# (Mewgenics mod 76) as new versions of the existing mod files.
+#
+# - Runs when a draft release is promoted to published (same trigger as reputation.yml).
+# - Can also be run manually. Manual runs default to dry_run=true, which resolves the
+#   NexusMods file IDs and builds the zips but uploads nothing.
+#
+# Requires the NEXUSMODS_API_KEY repository secret.
+# Optional repository variables (override auto-detection / mod id):
+#   NEXUSMODS_MOD_ID, NEXUSMODS_FILE_ID_MSI, NEXUSMODS_FILE_ID_EXE,
+#   NEXUSMODS_FILE_ID_DEB, NEXUSMODS_FILE_ID_APPIMAGE, NEXUSMODS_FILE_ID_RPM
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to upload (e.g. MewVoice-v0.3.0)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run: resolve IDs and build zips, but do not upload'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: nexusmods-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  upload-nexusmods:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            tag="$RELEASE_TAG"
+            body="$RELEASE_BODY"
+            dry_run="false"
+          else
+            tag="$INPUT_TAG"
+            body="$(gh release view "$tag" --repo "${{ github.repository }}" --json body --jq '.body')"
+            dry_run="$INPUT_DRY_RUN"
+          fi
+
+          version="${tag#MewVoice-}"
+          version="${version#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cannot derive a x.y.z version from tag '$tag'"
+            exit 1
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "dry_run=$dry_run"
+            delim="CHANGELOG_$(openssl rand -hex 8)"
+            echo "changelog<<$delim"
+            echo "$body"
+            echo "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Look up NexusMods file IDs
+        id: nexus
+        env:
+          NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID || '37804302139468' }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          OVERRIDE_MSI: ${{ vars.NEXUSMODS_FILE_ID_MSI }}
+          OVERRIDE_EXE: ${{ vars.NEXUSMODS_FILE_ID_EXE }}
+          OVERRIDE_DEB: ${{ vars.NEXUSMODS_FILE_ID_DEB }}
+          OVERRIDE_APPIMAGE: ${{ vars.NEXUSMODS_FILE_ID_APPIMAGE }}
+          OVERRIDE_RPM: ${{ vars.NEXUSMODS_FILE_ID_RPM }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$NEXUSMODS_API_KEY" ]; then
+            echo "::error::NEXUSMODS_API_KEY secret is not set"
+            exit 1
+          fi
+
+          resp="$(curl -sS -w $'\n%{http_code}' \
+            -H "apikey: $NEXUSMODS_API_KEY" \
+            -H "User-Agent: MewVoice-Release-Workflow" \
+            "https://api.nexusmods.com/v3/mods/${MOD_ID}/files")"
+          status="${resp##*$'\n'}"
+          json="${resp%$'\n'*}"
+
+          if [ "$status" != "200" ]; then
+            echo "::error::NexusMods returned HTTP $status when listing mod files: $json"
+            exit 1
+          fi
+
+          {
+            echo "## NexusMods mod files (mod ${MOD_ID})"
+            echo ""
+            echo "| id | name | active | versions | last upload |"
+            echo "|----|------|--------|----------|-------------|"
+            echo "$json" | jq -r '.data.mod_files[] | "| `\(.id)` | \(.name) | \(.is_active) | \(.versions_count) | \(.last_file_uploaded_at // "-") |"'
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          missing=0
+
+          # pick <slot> <override> <regex>: prints the file id to use
+          pick() {
+            local slot="$1" override="$2" regex="$3" ids count
+            if [ -n "$override" ]; then
+              echo "$override"
+              return 0
+            fi
+            ids="$(echo "$json" | jq -r --arg re "$regex" \
+              '.data.mod_files[] | select(.is_active == true) | select(.name | test($re; "i")) | .id')"
+            count="$(printf '%s' "$ids" | grep -c . || true)"
+            if [ "$count" != "1" ]; then
+              echo "::error::Expected exactly 1 active NexusMods file for $slot (regex '$regex'), found $count" >&2
+              missing=1
+              return 0
+            fi
+            echo "$ids"
+          }
+
+          msi="$(pick msi "$OVERRIDE_MSI" '\.msi$')"
+          exe="$(pick exe "$OVERRIDE_EXE" 'setup(\.exe)?$')"
+          deb="$(pick deb "$OVERRIDE_DEB" '\.deb$')"
+          appimage="$(pick appimage "$OVERRIDE_APPIMAGE" '\.appimage$')"
+          rpm="$(pick rpm "$OVERRIDE_RPM" '\.rpm$')"
+
+          {
+            echo "mod_id=$MOD_ID"
+            echo "msi_file_id=$msi"
+            echo "exe_file_id=$exe"
+            echo "deb_file_id=$deb"
+            echo "appimage_file_id=$appimage"
+            echo "rpm_file_id=$rpm"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$missing" != "0" ]; then
+            echo "::warning::Could not resolve every file id. See the table in the job summary; set NEXUSMODS_FILE_ID_* repository variables to override."
+            if [ "$DRY_RUN" != "true" ]; then
+              exit 1
+            fi
+          fi
+
+      - name: Download and zip installers
+        id: package
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          asset_dir="$RUNNER_TEMP/nexus-assets"
+          zip_dir="$RUNNER_TEMP/nexus-zips"
+          mkdir -p "$asset_dir" "$zip_dir"
+
+          msi="MewVoice_${VERSION}_x64_en-US.msi"
+          exe="MewVoice_${VERSION}_x64-setup.exe"
+          deb="MewVoice_${VERSION}_amd64.deb"
+          appimage="MewVoice_${VERSION}_amd64.AppImage"
+          rpm="MewVoice-${VERSION}-1.x86_64.rpm"
+
+          for asset in "$msi" "$exe" "$deb" "$appimage" "$rpm"; do
+            gh release download "$TAG" --repo "${{ github.repository }}" \
+              --pattern "$asset" --dir "$asset_dir"
+            [ -s "$asset_dir/$asset" ] || { echo "::error::Missing or empty asset $asset"; exit 1; }
+          done
+
+          # Previous Nexus uploads were zip-wrapped installers; keep doing that.
+          zip -j "$zip_dir/${msi}.zip"      "$asset_dir/$msi"
+          zip -j "$zip_dir/${exe%.exe}.zip" "$asset_dir/$exe"
+          zip -j "$zip_dir/${deb}.zip"      "$asset_dir/$deb"
+          zip -j "$zip_dir/${appimage}.zip" "$asset_dir/$appimage"
+          zip -j "$zip_dir/${rpm}.zip"      "$asset_dir/$rpm"
+
+          {
+            echo "msi_zip=$zip_dir/${msi}.zip"
+            echo "exe_zip=$zip_dir/${exe%.exe}.zip"
+            echo "deb_zip=$zip_dir/${deb}.zip"
+            echo "appimage_zip=$zip_dir/${appimage}.zip"
+            echo "rpm_zip=$zip_dir/${rpm}.zip"
+          } >> "$GITHUB_OUTPUT"
+
+          ls -l "$zip_dir"
+
+      - name: Upload MSI (primary) to NexusMods
+        id: upload_msi
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ steps.nexus.outputs.msi_file_id }}
+          filename: ${{ steps.package.outputs.msi_zip }}
+          version: ${{ steps.meta.outputs.version }}
+          display_name: MewVoice_${{ steps.meta.outputs.version }}_x64_en-US.msi
+          description: ${{ steps.meta.outputs.version }}_x64 MSI Installer
+          category: main
+          archive_existing_version: 'true'
+          primary_mod_manager_download: 'true'
+          allow_mod_manager_download: 'true'
+          update_mod_version: 'true'
+          mod_id: ${{ steps.nexus.outputs.mod_id }}
+          changelog: ${{ steps.meta.outputs.changelog }}
+
+      - name: Upload Windows setup.exe to NexusMods
+        id: upload_exe
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ steps.nexus.outputs.exe_file_id }}
+          filename: ${{ steps.package.outputs.exe_zip }}
+          version: ${{ steps.meta.outputs.version }}
+          display_name: MewVoice_${{ steps.meta.outputs.version }}_x64-setup.exe
+          description: ${{ steps.meta.outputs.version }}_x64 Desktop Installer
+          category: main
+          archive_existing_version: 'true'
+          primary_mod_manager_download: 'false'
+          allow_mod_manager_download: 'true'
+          update_mod_version: 'false'
+
+      - name: Upload .deb to NexusMods
+        id: upload_deb
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ steps.nexus.outputs.deb_file_id }}
+          filename: ${{ steps.package.outputs.deb_zip }}
+          version: ${{ steps.meta.outputs.version }}
+          display_name: MewVoice_${{ steps.meta.outputs.version }}_amd64.deb
+          description: LINUX ${{ steps.meta.outputs.version }}_amd64 Debian/Ubuntu Installer
+          category: main
+          archive_existing_version: 'true'
+          primary_mod_manager_download: 'false'
+          allow_mod_manager_download: 'true'
+          update_mod_version: 'false'
+
+      - name: Upload AppImage to NexusMods
+        id: upload_appimage
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ steps.nexus.outputs.appimage_file_id }}
+          filename: ${{ steps.package.outputs.appimage_zip }}
+          version: ${{ steps.meta.outputs.version }}
+          display_name: MewVoice_${{ steps.meta.outputs.version }}_amd64.AppImage
+          description: LINUX ${{ steps.meta.outputs.version }} AppImage Installer
+          category: main
+          archive_existing_version: 'true'
+          primary_mod_manager_download: 'false'
+          allow_mod_manager_download: 'true'
+          update_mod_version: 'false'
+
+      - name: Upload .rpm to NexusMods
+        id: upload_rpm
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ steps.nexus.outputs.rpm_file_id }}
+          filename: ${{ steps.package.outputs.rpm_zip }}
+          version: ${{ steps.meta.outputs.version }}
+          display_name: MewVoice-${{ steps.meta.outputs.version }}-1.x86_64.rpm
+          description: LINUX ${{ steps.meta.outputs.version }}_x86_64 Red Hat Installer
+          category: main
+          archive_existing_version: 'true'
+          primary_mod_manager_download: 'false'
+          allow_mod_manager_download: 'true'
+          update_mod_version: 'false'
+
+      - name: Write summary
+        if: always()
+        env:
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          MSI_ID: ${{ steps.nexus.outputs.msi_file_id }}
+          EXE_ID: ${{ steps.nexus.outputs.exe_file_id }}
+          DEB_ID: ${{ steps.nexus.outputs.deb_file_id }}
+          APPIMAGE_ID: ${{ steps.nexus.outputs.appimage_file_id }}
+          RPM_ID: ${{ steps.nexus.outputs.rpm_file_id }}
+          MSI_VER: ${{ steps.upload_msi.outputs.version_id }}
+          EXE_VER: ${{ steps.upload_exe.outputs.version_id }}
+          DEB_VER: ${{ steps.upload_deb.outputs.version_id }}
+          APPIMAGE_VER: ${{ steps.upload_appimage.outputs.version_id }}
+          RPM_VER: ${{ steps.upload_rpm.outputs.version_id }}
+        run: |
+          mode="UPLOADED"
+          [ "$DRY_RUN" = "true" ] && mode="DRY RUN (nothing uploaded)"
+          {
+            echo "## NexusMods upload: v${VERSION} - ${mode}"
+            echo ""
+            echo "| Installer | Nexus file id | New version id |"
+            echo "|-----------|---------------|----------------|"
+            echo "| MSI | ${MSI_ID:--} | ${MSI_VER:--} |"
+            echo "| setup.exe | ${EXE_ID:--} | ${EXE_VER:--} |"
+            echo "| .deb | ${DEB_ID:--} | ${DEB_VER:--} |"
+            echo "| AppImage | ${APPIMAGE_ID:--} | ${APPIMAGE_VER:--} |"
+            echo "| .rpm | ${RPM_ID:--} | ${RPM_VER:--} |"
+          } >> "$GITHUB_STEP_SUMMARY"
