@@ -11,6 +11,8 @@
     "lint": "npm run lint:ts && npm run lint:css",
     "lint:ts": "eslint .",
     "lint:css": "node ./node_modules/stylelint/bin/stylelint.mjs \"src/**/*.css\"",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -35,6 +37,7 @@
     "tailwindcss": "^4.2.1",
     "typescript": "~6.0.0",
     "typescript-eslint": "^8.57.2",
-    "vite": "^8.0.3"
+    "vite": "^8.0.3",
+    "vitest": "^5.1.2"
   }
 }

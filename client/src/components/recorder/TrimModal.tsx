@@ -9,17 +9,41 @@ interface TrimModalProps {
   onClose: () => void;
 }
 
-// Helper to find silence range
-// TODO: Consider making the hardcoded -45dB threshold configurable or adapt it based on the noise floor dynamically.
-function getSilenceRange(buffer: AudioBuffer, thresholdDb: number = -45): { start: number; end: number } {
-  const data = buffer.getChannelData(0);
+/**
+ * Estimate an adaptive silence threshold (dB) from the 15th-percentile 10 ms RMS
+ * noise floor, plus a +12 dB margin, clamped to [-55, -25] dB.
+ */
+function estimateAdaptiveThresholdDb(samples: Float32Array, sampleRate: number): number {
+  const step = Math.max(1, Math.floor(sampleRate * 0.01));
+  const frameDbs: number[] = [];
+
+  for (let i = 0; i < samples.length; i += step) {
+    const end = Math.min(i + step, samples.length);
+    let sumSq = 0;
+    for (let j = i; j < end; j++) {
+      sumSq += samples[j] * samples[j];
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, end - i));
+    frameDbs.push(rms > 0 ? 20 * Math.log10(rms) : -100);
+  }
+
+  if (frameDbs.length === 0) return -45;
+  frameDbs.sort((a, b) => a - b);
+  const floorDb = frameDbs[Math.floor(frameDbs.length * 0.15)];
+  return Math.max(-55, Math.min(-25, Math.round(floorDb + 12)));
+}
+
+function getSilenceRangeFromSamples(
+  data: Float32Array,
+  sampleRate: number,
+  thresholdDb: number,
+): { start: number; end: number } {
   const thresh = Math.pow(10, thresholdDb / 20);
-  const step = Math.floor(buffer.sampleRate * 0.01); // 10ms check
+  const step = Math.max(1, Math.floor(sampleRate * 0.01)); // 10ms check
 
   let firstSound = 0;
   let lastSound = data.length;
 
-  // Find start
   for (let i = 0; i < data.length; i += step) {
     let max = 0;
     const end = Math.min(i + step, data.length);
@@ -32,7 +56,6 @@ function getSilenceRange(buffer: AudioBuffer, thresholdDb: number = -45): { star
     }
   }
 
-  // Find end
   for (let i = data.length; i > 0; i -= step) {
     const start = Math.max(0, i - step);
     let max = 0;
@@ -46,13 +69,21 @@ function getSilenceRange(buffer: AudioBuffer, thresholdDb: number = -45): { star
   }
 
   return {
-    start: firstSound / buffer.sampleRate,
-    end: lastSound / buffer.sampleRate
+    start: firstSound / sampleRate,
+    end: lastSound / sampleRate,
   };
+}
+
+function getSilenceRange(buffer: AudioBuffer, thresholdDb?: number): { start: number; end: number } {
+  const data = buffer.getChannelData(0);
+  const effectiveDb = thresholdDb ?? estimateAdaptiveThresholdDb(data, buffer.sampleRate);
+  return getSilenceRangeFromSamples(data, buffer.sampleRate, effectiveDb);
 }
 
 export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
   const [volumeDb, setVolumeDb] = useState(0);
+  const [autoThreshold, setAutoThreshold] = useState(true);
+  const [manualThresholdDb, setManualThresholdDb] = useState(-45);
   const [buffer, setBuffer] = useState<AudioBuffer | null>(null);
   // Default to full duration until loaded
   const [startTime, setStartTime] = useState(0);
@@ -67,9 +98,9 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
   useEffect(() => {
     decodeAudio(clip.blob).then(b => {
       setBuffer(b);
-      // Run auto-trim on load
-      const range = getSilenceRange(b);
-      // Add a tiny buffer (0.1s)
+      const adaptiveDb = estimateAdaptiveThresholdDb(b.getChannelData(0), b.sampleRate);
+      setManualThresholdDb(adaptiveDb);
+      const range = getSilenceRange(b, adaptiveDb);
       const s = Math.max(0, range.start - 0.05);
       const e = Math.min(b.duration, range.end + 0.05);
 
@@ -82,7 +113,11 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
 
   const handleAutoTrim = () => {
     if (!buffer) return;
-    const range = getSilenceRange(buffer);
+    const thresholdDb = autoThreshold
+      ? estimateAdaptiveThresholdDb(buffer.getChannelData(0), buffer.sampleRate)
+      : manualThresholdDb;
+    if (autoThreshold) setManualThresholdDb(thresholdDb);
+    const range = getSilenceRange(buffer, thresholdDb);
     const s = Math.max(0, range.start - 0.05);
     const e = Math.min(buffer.duration, range.end + 0.05);
     setStartTime(s);
@@ -140,7 +175,6 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
       const { blob: trimmedBlob } = await trimAudio(buffer, startTime, endTime);
 
       // 2. Apply volume adjustment (and normalization) using our converter
-      const { convertToGameWav } = await import('@/lib/audioConverter');
       const { wavBlob } = await convertToGameWav(trimmedBlob, volumeDb);
 
       const url = URL.createObjectURL(wavBlob);
@@ -268,6 +302,28 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
               >
                 ✨ Auto-Trim
               </button>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-mew-muted self-end mb-1">
+              <label className="flex items-center gap-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoThreshold}
+                  onChange={(e) => setAutoThreshold(e.target.checked)}
+                />
+                Auto
+              </label>
+              <input
+                type="range"
+                min={-60}
+                max={-20}
+                step={1}
+                disabled={autoThreshold}
+                value={manualThresholdDb}
+                onChange={(e) => setManualThresholdDb(Number(e.target.value))}
+                className="w-20 accent-mew-accent disabled:opacity-40"
+                title="Silence detection threshold (dB)"
+              />
+              <span className="font-mono w-10 text-right">{manualThresholdDb}dB</span>
             </div>
           </div>
 
