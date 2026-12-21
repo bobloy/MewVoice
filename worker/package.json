@@ -9,7 +9,9 @@
     "lint": "eslint .",
     "db:init": "wrangler d1 execute mewvoice-db --local --file=./schema.sql",
     "db:init:remote": "wrangler d1 execute mewvoice-db --remote --file=./schema.sql",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "hono": "^4.12.9",
@@ -23,6 +25,7 @@
     "globals": "^17.4.0",
     "typescript": "~6.0.0",
     "typescript-eslint": "^8.57.2",
+    "vitest": "^5.1.2",
     "wrangler": "^4.76.0"
   }
 }
