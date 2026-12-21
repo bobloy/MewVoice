@@ -78,8 +78,84 @@ pub fn scan_installed_packs(mod_root: String) -> Result<String, String> {
     serde_json::to_string(&packs).map_err(|e| format!("Failed to serialize packs: {e}"))
 }
 
-/// Count WAV files in a voice pack directory, grouped by action prefix.
-// TODO: Support more audio formats beyond WAV (e.g., OGG, MP3) - currently only .wav files are counted
+const SUPPORTED_AUDIO_EXTS: &[&str] = &[".wav", ".ogg", ".mp3"];
+
+fn is_supported_audio(name_lower: &str) -> bool {
+    SUPPORTED_AUDIO_EXTS.iter().any(|ext| name_lower.ends_with(ext))
+}
+
+fn mime_for_audio(name_lower: &str) -> &'static str {
+    if name_lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if name_lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else {
+        "audio/wav"
+    }
+}
+
+/// Read one preview clip (preferring normal*) from an installed pack as base64 JSON.
+#[tauri::command]
+pub fn read_pack_preview_clip(mod_root: String, folder_name: String) -> Result<String, String> {
+    if folder_name.is_empty()
+        || folder_name.contains("..")
+        || folder_name.contains('/')
+        || folder_name.contains('\\')
+    {
+        return Err("Invalid pack folder name".to_string());
+    }
+
+    let audio_dir = PathBuf::from(&mod_root)
+        .join("MewVoice")
+        .join("audio")
+        .join("voices")
+        .join(&folder_name);
+
+    if !audio_dir.exists() || !audio_dir.is_dir() {
+        return Err("Voice pack audio directory not found".to_string());
+    }
+
+    let mut files: Vec<(String, PathBuf)> = fs::read_dir(&audio_dir)
+        .map_err(|e| format!("Failed to read audio directory: {e}"))?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if is_supported_audio(&name.to_lowercase()) {
+                Some((name, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if files.is_empty() {
+        return Err("No audio clips found in pack".to_string());
+    }
+
+    files.sort_by(|a, b| {
+        let a_normal = a.0.to_lowercase().starts_with("normal");
+        let b_normal = b.0.to_lowercase().starts_with("normal");
+        b_normal.cmp(&a_normal).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let (file_name, clip_path) = &files[0];
+    let bytes = fs::read(clip_path).map_err(|e| format!("Failed to read clip: {e}"))?;
+    use base64::Engine;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    Ok(serde_json::json!({
+        "fileName": file_name,
+        "mimeType": mime_for_audio(&file_name.to_lowercase()),
+        "dataBase64": data_base64,
+    })
+    .to_string())
+}
+
+/// Count audio clips (.wav, .ogg, .mp3) in a voice pack directory, grouped by action prefix.
 fn count_clips(audio_dir: &PathBuf) -> serde_json::Map<String, serde_json::Value> {
     let mut counts: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let actions = [
@@ -93,7 +169,7 @@ fn count_clips(audio_dir: &PathBuf) -> serde_json::Map<String, serde_json::Value
                 .to_string_lossy()
                 .to_lowercase();
 
-            if !name.ends_with(".wav") {
+            if !is_supported_audio(&name) {
                 continue;
             }
 
@@ -155,5 +231,34 @@ fn capitalize(s: &str) -> String {
     match c.next() {
         None => String::new(),
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_clips_supports_wav_ogg_and_mp3() {
+        let dir = std::env::temp_dir().join(format!(
+            "mewvoice-scan-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("normal1.wav"), b"wav").unwrap();
+        fs::write(dir.join("normal2.ogg"), b"ogg").unwrap();
+        fs::write(dir.join("hit1.mp3"), b"mp3").unwrap();
+        fs::write(dir.join("notes.txt"), b"ignore").unwrap();
+
+        let counts = count_clips(&dir);
+        assert_eq!(counts.get("Normal").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(counts.get("Hit").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(counts.len(), 2);
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

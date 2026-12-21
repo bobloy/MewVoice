@@ -23,12 +23,15 @@ pub fn run() {
             commands::state::save_state,
             commands::paths::pick_folder,
             commands::paths::validate_mod_path,
+            commands::paths::detect_mod_paths,
             commands::catgen::write_voice_patch,
+            commands::catgen::read_voice_patch,
             commands::install::install_pack,
             commands::install::uninstall_pack,
             commands::remote::list_remote_packs,
             commands::remote::download_and_install_pack,
             commands::scan::scan_installed_packs,
+            commands::scan::read_pack_preview_clip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

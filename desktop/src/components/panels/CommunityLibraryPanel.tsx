@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CommunityLibraryFilters, CommunityPackMeta } from '@/types/library';
-import { getCommunityPreviewUrl, listCommunityPacks } from '@/lib/commands';
+import type { CommunityLibraryFilters, CommunityPackMeta, PackDownloadProgress } from '@/types/library';
+import { getCommunityPreviewUrl, listCommunityPacks, onPackDownloadProgress } from '@/lib/commands';
 
 interface CommunityLibraryPanelProps {
   modRoot: string | null;
@@ -11,7 +11,6 @@ interface CommunityLibraryPanelProps {
 
 const PAGE_SIZE = 20;
 const SEARCH_DEBOUNCE_MS = 250;
-// TODO: Move this panel to cursor pagination + virtualization when the library grows further.
 
 const DEFAULT_FILTERS: CommunityLibraryFilters = {
   sort: 'newest',
@@ -29,6 +28,8 @@ export default function CommunityLibraryPanel({
   const [packs, setPacks] = useState<CommunityPackMeta[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<Record<string, PackDownloadProgress>>({});
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -49,7 +50,7 @@ export default function CommunityLibraryPanel({
   const installedSet = useMemo(() => new Set(installedPackIds), [installedPackIds]);
 
   const fetchPacks = useCallback(
-    async (nextFilters: CommunityLibraryFilters, offset: number, append: boolean) => {
+    async (nextFilters: CommunityLibraryFilters, offset: number, append: boolean, cursor?: string | null) => {
       const fetchId = ++fetchIdRef.current;
 
       if (append) {
@@ -62,7 +63,7 @@ export default function CommunityLibraryPanel({
       setError(null);
 
       try {
-        const result = await listCommunityPacks(nextFilters, offset, PAGE_SIZE);
+        const result = await listCommunityPacks(nextFilters, offset, PAGE_SIZE, cursor);
         if (fetchId !== fetchIdRef.current) return;
 
         if (append) {
@@ -72,6 +73,7 @@ export default function CommunityLibraryPanel({
         }
         setTotal(result.total);
         setHasMore(result.hasMore);
+        setNextCursor(result.nextCursor ?? null);
         hasLoadedRef.current = true;
       } catch {
         if (fetchId !== fetchIdRef.current) return;
@@ -127,6 +129,18 @@ export default function CommunityLibraryPanel({
   }, [fetchPacks, filters.q]);
 
   useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    onPackDownloadProgress((p) => {
+      setDownloadProgress((curr) => ({ ...curr, [p.packId]: p }));
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     return () => {
       if (audioRef.current) {
         audioRef.current.pause();
@@ -137,8 +151,8 @@ export default function CommunityLibraryPanel({
 
   const handleLoadMore = useCallback(() => {
     if (!hasMore || loadingMore) return;
-    fetchPacks(filters, packs.length, true);
-  }, [hasMore, loadingMore, fetchPacks, filters, packs.length]);
+    fetchPacks(filters, packs.length, true, nextCursor);
+  }, [hasMore, loadingMore, fetchPacks, filters, packs.length, nextCursor]);
 
   const refresh = useCallback(() => {
     fetchPacks(filters, 0, false);
@@ -146,7 +160,6 @@ export default function CommunityLibraryPanel({
 
   const handleInstall = useCallback(
     async (packId: string) => {
-      // TODO: Surface per-pack download progress from Tauri for better install feedback.
       setInstallingPackIds((current) =>
         current.includes(packId) ? current : [...current, packId],
       );
@@ -154,6 +167,11 @@ export default function CommunityLibraryPanel({
         await onInstallPack(packId);
       } finally {
         setInstallingPackIds((current) => current.filter((id) => id !== packId));
+        setDownloadProgress((curr) => {
+          const next = { ...curr };
+          delete next[packId];
+          return next;
+        });
       }
     },
     [onInstallPack],
@@ -323,18 +341,34 @@ export default function CommunityLibraryPanel({
                       )}
                     </div>
 
-                    <div className="mt-3 flex items-center justify-end">
-                      <button
-                        onClick={() => handleInstall(pack.id)}
-                        disabled={!modRoot || isInstalling}
-                        className={`px-3 py-1.5 text-sm rounded transition-colors ${
-                          !modRoot || isInstalling
-                            ? 'bg-mew-surface border border-mew-highlight/50 text-mew-muted'
-                            : 'bg-mew-accent text-white hover:bg-mew-accent/80'
-                        }`}
-                      >
-                        {isInstalling ? 'Installing...' : isInstalled ? 'Reinstall' : 'Download + Install'}
-                      </button>
+                    <div className="mt-3 flex flex-col gap-1.5">
+                      {isInstalling && downloadProgress[pack.id] && (
+                        <div className="w-full h-1.5 bg-mew-bg rounded overflow-hidden">
+                          <div
+                            className="h-full bg-mew-accent transition-all"
+                            style={{ width: `${downloadProgress[pack.id].percent ?? 100}%` }}
+                          />
+                        </div>
+                      )}
+                      <div className="flex items-center justify-end">
+                        <button
+                          onClick={() => handleInstall(pack.id)}
+                          disabled={!modRoot || isInstalling}
+                          className={`px-3 py-1.5 text-sm rounded transition-colors ${
+                            !modRoot || isInstalling
+                              ? 'bg-mew-surface border border-mew-highlight/50 text-mew-muted'
+                              : 'bg-mew-accent text-white hover:bg-mew-accent/80'
+                          }`}
+                        >
+                          {isInstalling
+                            ? downloadProgress[pack.id]?.percent != null
+                              ? `Installing (${downloadProgress[pack.id].percent}%)...`
+                              : 'Installing...'
+                            : isInstalled
+                              ? 'Reinstall'
+                              : 'Download + Install'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );

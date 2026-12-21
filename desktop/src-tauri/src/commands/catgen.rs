@@ -40,6 +40,21 @@ pub fn write_voice_patch(mod_root: String, content: String) -> Result<(), String
     Ok(())
 }
 
+/// Read the existing catgen.gon.patch, or return Ok(None) if it does not exist yet.
+#[tauri::command]
+pub fn read_voice_patch(mod_root: String) -> Result<Option<String>, String> {
+    let patch_path = PathBuf::from(&mod_root)
+        .join("MewVoice")
+        .join("data")
+        .join("catgen.gon.patch");
+    if !patch_path.exists() {
+        return Ok(None);
+    }
+    fs::read_to_string(&patch_path)
+        .map(Some)
+        .map_err(|e| format!("Failed to read existing patch file: {e}"))
+}
+
 /// Ensure the MewVoice mod has a valid description.json (Mewtator) and
 /// modinfo.gon (Mewgenics 1.2+). Existing files are never overwritten.
 pub(crate) fn ensure_mod_metadata(mewvoice_dir: &Path) -> Result<(), String> {
@@ -107,6 +122,19 @@ mod tests {
         ensure_mod_metadata(&mew).unwrap();
 
         assert_eq!(fs::read_to_string(mew.join("modinfo.gon")).unwrap(), "requires_version 1.3\n");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_voice_patch_returns_none_then_some() {
+        let root = temp_root("readpatch");
+        let root_str = root.to_string_lossy().to_string();
+        assert_eq!(read_voice_patch(root_str.clone()).unwrap(), None);
+
+        let content = "voice_sets.append {\n    cat1 1\n}\n".to_string();
+        write_voice_patch(root_str.clone(), content.clone()).unwrap();
+        assert_eq!(read_voice_patch(root_str).unwrap(), Some(content));
+
         fs::remove_dir_all(&root).ok();
     }
 }

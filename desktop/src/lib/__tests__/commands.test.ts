@@ -1,0 +1,29 @@
+import { describe, it, expect } from 'vitest';
+import {
+  TauriCommandError,
+  loadState,
+  detectModPaths,
+  readVoicePatch,
+  onPackDownloadProgress,
+} from '@/lib/commands';
+
+describe('commands', () => {
+  it('TauriCommandError captures command name, message, and cause', () => {
+    const cause = new Error('boom');
+    const err = new TauriCommandError('install_pack', 'failed', cause);
+    expect(err.name).toBe('TauriCommandError');
+    expect(err.command).toBe('install_pack');
+    expect(err.message).toBe('failed');
+    expect(err.cause).toBe(cause);
+  });
+
+  it('provides safe browser-mode fallbacks when Tauri runtime is absent', async () => {
+    const state = await loadState();
+    expect(state.packs).toEqual([]);
+    expect(await detectModPaths()).toEqual([]);
+    expect(await readVoicePatch('C:\\mods')).toBeNull();
+    const unlisten = await onPackDownloadProgress(() => {});
+    expect(typeof unlisten).toBe('function');
+    unlisten();
+  });
+});

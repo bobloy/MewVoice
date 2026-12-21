@@ -23,6 +23,25 @@ export default function SettingsPanel({
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<Awaited<ReturnType<typeof import('@tauri-apps/plugin-updater')['check']>>>(null);
   const [updateReadyToRestart, setUpdateReadyToRestart] = useState(false);
+  const [detectedPaths, setDetectedPaths] = useState<string[] | null>(null);
+  const [isDetecting, setIsDetecting] = useState(false);
+
+  const handleAutoDetect = async () => {
+    setIsDetecting(true);
+    try {
+      const found = await cmd.detectModPaths();
+      setDetectedPaths(found);
+      if (found.length === 1) {
+        onSetModRoot(found[0]);
+        onScan();
+      }
+    } catch (err) {
+      console.error('Auto-detect failed:', err);
+      setDetectedPaths([]);
+    } finally {
+      setIsDetecting(false);
+    }
+  };
 
   const handleCheckUpdate = async () => {
     // Check if running in Tauri (not plain browser)
@@ -145,7 +164,36 @@ export default function SettingsPanel({
           >
             Browse
           </button>
+          <button
+            onClick={handleAutoDetect}
+            disabled={isDetecting}
+            className="px-3 py-2 text-sm bg-mew-surface border border-mew-highlight/50 rounded hover:bg-mew-highlight/30 transition-colors disabled:opacity-50"
+          >
+            {isDetecting ? 'Scanning...' : 'Auto-Detect'}
+          </button>
         </div>
+        {detectedPaths && (
+          <div className="mb-2 text-xs">
+            {detectedPaths.length === 0 ? (
+              <p className="text-mew-muted/70">No Mewtator or Mewgenics mods folders detected. Use Browse to select one manually.</p>
+            ) : (
+              <div className="space-y-1">
+                {detectedPaths.map((p) => (
+                  <button
+                    key={p}
+                    onClick={() => {
+                      onSetModRoot(p);
+                      onScan();
+                    }}
+                    className="block w-full text-left px-2.5 py-1.5 rounded bg-mew-bg border border-mew-highlight/40 hover:border-mew-accent truncate"
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div className="flex gap-2">
           {modRoot && (
             <button

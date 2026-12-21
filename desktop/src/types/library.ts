@@ -21,4 +21,12 @@ export interface CommunityLibraryResult {
   packs: CommunityPackMeta[];
   total: number;
   hasMore: boolean;
+  nextCursor?: string | null;
+}
+
+export interface PackDownloadProgress {
+  packId: string;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
 }
