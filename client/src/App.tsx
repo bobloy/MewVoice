@@ -1,8 +1,16 @@
+import { lazy, Suspense } from 'react';
 import { NavLink, Navigate, Route, Routes } from 'react-router-dom';
-import { PackBuilder } from '@/components/pack-builder/PackBuilder';
-import { LibraryBrowser } from '@/components/library/LibraryBrowser';
-import { InstructionsPage } from '@/components/instructions/InstructionsPage';
 import { useAuth } from '@/hooks/useAuth';
+
+const PackBuilder = lazy(() =>
+  import('@/components/pack-builder/PackBuilder').then((m) => ({ default: m.PackBuilder })),
+);
+const LibraryBrowser = lazy(() =>
+  import('@/components/library/LibraryBrowser').then((m) => ({ default: m.LibraryBrowser })),
+);
+const InstructionsPage = lazy(() =>
+  import('@/components/instructions/InstructionsPage').then((m) => ({ default: m.InstructionsPage })),
+);
 
 function App() {
   const { user, loading, login, logout } = useAuth();
@@ -78,14 +86,15 @@ function App() {
 
       {/* Main content */}
       <main className="px-4 py-8">
-        {/* TODO: Split route-level bundles so /browse can load without create-page recorder code. */}
-        <Routes>
-          <Route path="/" element={<Navigate to="/create" replace />} />
-          <Route path="/create" element={<PackBuilder />} />
-          <Route path="/browse" element={<LibraryBrowser />} />
-          <Route path="/instructions" element={<InstructionsPage />} />
-          <Route path="*" element={<Navigate to="/create" replace />} />
-        </Routes>
+        <Suspense fallback={<div className="text-center py-16 text-mew-muted">Loading...</div>}>
+          <Routes>
+            <Route path="/" element={<Navigate to="/create" replace />} />
+            <Route path="/create" element={<PackBuilder />} />
+            <Route path="/browse" element={<LibraryBrowser />} />
+            <Route path="/instructions" element={<InstructionsPage />} />
+            <Route path="*" element={<Navigate to="/create" replace />} />
+          </Routes>
+        </Suspense>
       </main>
 
       {/* Footer */}

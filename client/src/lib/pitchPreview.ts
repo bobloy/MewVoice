@@ -17,7 +17,16 @@ function getAudioContext(): AudioContext {
 
 const decodedCache = new WeakMap<Blob, AudioBuffer>();
 
-export async function playWithRandomPitch(blob: Blob): Promise<void> {
+export function computeRandomPlaybackRate(maxSemitones = 5, rand: () => number = Math.random): number {
+  const clamped = Math.max(0, maxSemitones);
+  const semitones = (rand() * 2 - 1) * clamped;
+  return Math.pow(2, semitones / 12);
+}
+
+export async function playWithRandomPitch(
+  blob: Blob,
+  options: { maxSemitones?: number } = {},
+): Promise<void> {
   const ctx = getAudioContext();
   if (ctx.state === 'suspended') await ctx.resume();
 
@@ -31,11 +40,7 @@ export async function playWithRandomPitch(blob: Blob): Promise<void> {
 
   const source = ctx.createBufferSource();
   source.buffer = audioBuffer;
-
-  // Random pitch: ±5 semitones ≈ playbackRate between 0.75 and 1.33
-  const semitones = (Math.random() - 0.5) * 10; // -5 to +5
-  // TODO: Let this preview component accept limits or configuration (e.g., config for max random semitones).
-  source.playbackRate.value = Math.pow(2, semitones / 12);
+  source.playbackRate.value = computeRandomPlaybackRate(options.maxSemitones ?? 5);
 
   source.connect(ctx.destination);
   source.start();

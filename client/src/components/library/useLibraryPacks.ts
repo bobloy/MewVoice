@@ -19,6 +19,7 @@ export function useLibraryPacks() {
   const [packs, setPacks] = useState<VoicePackMeta[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -42,7 +43,7 @@ export function useLibraryPacks() {
     author: filters.author,
   });
 
-  const fetchPacks = useCallback(async (f: LibraryFilters, offset: number, append: boolean) => {
+  const fetchPacks = useCallback(async (f: LibraryFilters, offset: number, append: boolean, cursor?: string | null) => {
     const id = ++fetchIdRef.current;
     if (append) {
       setLoadingMore(true);
@@ -54,7 +55,7 @@ export function useLibraryPacks() {
     setError('');
 
     try {
-      const result = await listVoicePacks(f, offset, BATCH_SIZE);
+      const result = await listVoicePacks(f, offset, BATCH_SIZE, cursor);
       // Only apply if this is still the latest fetch
       if (id !== fetchIdRef.current) return;
       if (append) {
@@ -64,6 +65,7 @@ export function useLibraryPacks() {
       }
       setTotal(result.total);
       setHasMore(result.hasMore);
+      setNextCursor(result.nextCursor ?? null);
       hasLoadedRef.current = true;
     } catch {
       if (id !== fetchIdRef.current) return;
@@ -131,8 +133,8 @@ export function useLibraryPacks() {
 
   const loadMore = useCallback(() => {
     if (loadingMore || !hasMore) return;
-    fetchPacks(filters, packs.length, true);
-  }, [loadingMore, hasMore, filters, packs.length, fetchPacks]);
+    fetchPacks(filters, packs.length, true, nextCursor);
+  }, [loadingMore, hasMore, filters, packs.length, fetchPacks, nextCursor]);
 
   const refresh = useCallback(() => {
     fetchPacks(filters, 0, false);

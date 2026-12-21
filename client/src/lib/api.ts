@@ -74,9 +74,14 @@ export async function listVoicePacks(
   filters: Partial<LibraryFilters> = {},
   offset = 0,
   limit = 20,
-): Promise<{ packs: VoicePackMeta[]; total: number; hasMore: boolean }> {
+  cursor?: string | null,
+): Promise<{ packs: VoicePackMeta[]; total: number; hasMore: boolean; nextCursor?: string | null }> {
   const params = new URLSearchParams();
-  params.set('offset', String(offset));
+  if (cursor) {
+    params.set('cursor', cursor);
+  } else {
+    params.set('offset', String(offset));
+  }
   params.set('limit', String(limit));
   if (filters.sort) params.set('sort', filters.sort);
   if (filters.q) params.set('q', filters.q);

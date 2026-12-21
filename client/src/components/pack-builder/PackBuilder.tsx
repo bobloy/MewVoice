@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   VoicePack,
   VoiceAction,
@@ -12,6 +12,8 @@ import { ActionRecorder } from '@/components/recorder/ActionRecorder';
 import { ResumeSessionModal } from '@/components/pack-builder/ResumeSessionModal';
 import { uploadVoicePack, publishVoicePack } from '@/lib/api';
 import { convertToGameWav } from '@/lib/audioConverter';
+import { validateAudioClip } from '@/lib/audio';
+import { analyzeVoicePack } from '@/lib/packDoctor';
 import { useAuth } from '@/hooks/useAuth';
 import { hasSession, sessionSavedAt, saveSession, loadSession, clearSession } from '@/lib/sessionCache';
 
@@ -75,7 +77,9 @@ export function PackBuilder() {
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [publishStatus, setPublishStatus] = useState<'idle' | 'publishing' | 'published' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState('');
+  const [doctorOpen, setDoctorOpen] = useState(false);
 
+  const doctorReport = useMemo(() => analyzeVoicePack(pack), [pack]);
   const totalClips = Object.values(pack.clips).reduce((sum, arr) => sum + arr.length, 0);
   const missingCore = CORE_ACTIONS.filter((a) => pack.clips[a].length === 0);
   const canBuild = pack.name.trim() !== '' && missingCore.length === 0;
@@ -120,9 +124,14 @@ export function PackBuilder() {
       const clipToMove = prev.clips[fromAction].find(c => c.id === clipId);
       if (!clipToMove) return prev;
 
-      // TODO: Re-validate the clip against the new target action's requirements (e.g. duration limits)
-      // Update action in clip object
-      const movedClip = { ...clipToMove, action: toAction };
+      const validation = validateAudioClip(clipToMove.blob, clipToMove.duration, toAction);
+      const movedClip: AudioClip = {
+        ...clipToMove,
+        action: toAction,
+        isValid: validation.valid,
+        validationErrors: validation.errors,
+        validationWarnings: validation.warnings,
+      };
 
       return {
         ...prev,
@@ -140,10 +149,14 @@ export function PackBuilder() {
       const clipToCopy = prev.clips[fromAction].find(c => c.id === clipId);
       if (!clipToCopy) return prev;
 
+      const validation = validateAudioClip(clipToCopy.blob, clipToCopy.duration, toAction);
       const copiedClip: AudioClip = {
         ...clipToCopy,
         id: `${clipToCopy.id}_copy_${Date.now()}`,
         action: toAction,
+        isValid: validation.valid,
+        validationErrors: validation.errors,
+        validationWarnings: validation.warnings,
       };
 
       return {
@@ -163,9 +176,7 @@ export function PackBuilder() {
 
     setErrorMsg('');
 
-    // TODO: Consider offloading this conversion phase to a Web Worker 
-    // to prevent blocking the main thread during large pack builds.
-    // Phase 1: Convert all clips to WAV client-side
+    // Phase 1: Convert all clips to WAV client-side (PCM encode offloaded to Web Worker)
     setBuildStatus('converting');
     const allClips: { action: VoiceAction; clip: AudioClip }[] = [];
     for (const [action, clips] of Object.entries(pack.clips)) {
@@ -348,6 +359,47 @@ export function PackBuilder() {
       )}
 
       {/* Build / Download / Publish section */}
+      {buildStatus !== 'done' && (
+        <div className="bg-mew-surface rounded-xl p-4 mb-4 border border-mew-border/30">
+          <button
+            type="button"
+            onClick={() => setDoctorOpen((prev) => !prev)}
+            aria-expanded={doctorOpen}
+            className="w-full flex items-center justify-between text-left"
+          >
+            <span className="text-sm font-semibold text-mew-text">Pack Doctor</span>
+            <span
+              className={`text-xs px-2 py-0.5 rounded-full ${
+                doctorReport.status === 'ready'
+                  ? 'bg-green-900/40 text-green-400'
+                  : doctorReport.status === 'warnings'
+                    ? 'bg-amber-900/40 text-amber-400'
+                    : 'bg-red-900/40 text-red-400'
+              }`}
+            >
+              {doctorReport.status === 'ready'
+                ? 'Ready'
+                : doctorReport.status === 'warnings'
+                  ? `${doctorReport.issues.length} warning${doctorReport.issues.length === 1 ? '' : 's'}`
+                  : `${doctorReport.issues.filter((i) => i.severity === 'error').length} issue${doctorReport.issues.filter((i) => i.severity === 'error').length === 1 ? '' : 's'} to fix`}
+            </span>
+          </button>
+          {doctorOpen && doctorReport.issues.length > 0 && (
+            <ul className="mt-3 space-y-1 text-xs border-t border-mew-border/20 pt-2">
+              {doctorReport.issues.map((issue, idx) => (
+                <li
+                  key={idx}
+                  className={issue.severity === 'error' ? 'text-red-400' : 'text-amber-400'}
+                >
+                  {issue.severity === 'error' ? '✕ ' : '⚠ '}
+                  {issue.message}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       <div className="bg-mew-surface rounded-xl p-6 border border-mew-border/30">
         {buildStatus === 'done' && downloadUrl ? (
           <div className="text-center space-y-4">
