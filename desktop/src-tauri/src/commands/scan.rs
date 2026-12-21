@@ -21,6 +21,9 @@ pub fn scan_installed_packs(mod_root: String) -> Result<String, String> {
 
     let mut packs = Vec::new();
 
+    // Backfill description.json / modinfo.gon for existing installs (Mewgenics 1.2+).
+    crate::commands::catgen::ensure_mod_metadata(&PathBuf::from(&mod_root).join("MewVoice"))?;
+
     let entries = fs::read_dir(&voices_dir)
         .map_err(|e| format!("Failed to read voices directory: {e}"))?;
 

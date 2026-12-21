@@ -42,6 +42,8 @@ export async function buildVoicePackZip(
     version: '1.0.0',
   };
   zip.file('description.json', JSON.stringify(mewtatorMeta, null, 2));
+  // Mewgenics 1.2+ requires modinfo.gon in each mod folder
+  zip.file('modinfo.gon', 'requires_version [1.0 1.1 1.2]\n');
   zip.file(`metadata_${packName}.json`, JSON.stringify(metadata, null, 2));
 
   // Group files by action for GON generation
