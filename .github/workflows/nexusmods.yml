@@ -117,9 +117,7 @@ jobs:
             echo "|----|------|--------|----------|-------------|"
             echo "$json" | jq -r '.data.mod_files[] | "| `\(.id)` | \(.name) | \(.is_active) | \(.versions_count) | \(.last_file_uploaded_at // "-") |"'
             echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          missing=0
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
           # pick <slot> <override> <regex>: prints the file id to use
           pick() {
@@ -133,7 +131,6 @@ jobs:
             count="$(printf '%s' "$ids" | grep -c . || true)"
             if [ "$count" != "1" ]; then
               echo "::error::Expected exactly 1 active NexusMods file for $slot (regex '$regex'), found $count" >&2
-              missing=1
               return 0
             fi
             echo "$ids"
@@ -154,8 +151,8 @@ jobs:
             echo "rpm_file_id=$rpm"
           } >> "$GITHUB_OUTPUT"
 
-          if [ "$missing" != "0" ]; then
-            echo "::warning::Could not resolve every file id. See the table in the job summary; set NEXUSMODS_FILE_ID_* repository variables to override."
+          if [ -z "$msi" ] || [ -z "$exe" ] || [ -z "$deb" ] || [ -z "$appimage" ] || [ -z "$rpm" ]; then
+            echo "::warning::Could not resolve every file id. See the table above; set NEXUSMODS_FILE_ID_* repository variables to override."
             if [ "$DRY_RUN" != "true" ]; then
               exit 1
             fi
