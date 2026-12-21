@@ -1,9 +1,15 @@
-import { useCallback, useState } from 'react';
-import type { InstalledVoicePack } from '@/types/manager';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { InstalledVoicePack, VoiceProfile } from '@/types/manager';
+import * as cmd from '@/lib/commands';
 
 interface InstalledPacksPanelProps {
   packs: InstalledVoicePack[];
   modRoot: string | null;
+  profiles?: VoiceProfile[];
+  activeProfileId?: string | null;
+  onSaveProfile?: (name: string) => void;
+  onApplyProfile?: (profileId: string) => void;
+  onDeleteProfile?: (profileId: string) => void;
   onToggle: (packId: string) => void;
   onSetFrequency: (packId: string, freq: number) => void;
   onImport: (zipPath: string) => void;
@@ -17,6 +23,11 @@ const MEWVOICE_URL = 'https://mewvoice.com';
 export default function InstalledPacksPanel({
   packs,
   modRoot,
+  profiles = [],
+  activeProfileId = null,
+  onSaveProfile,
+  onApplyProfile,
+  onDeleteProfile,
   onToggle,
   onSetFrequency,
   onImport,
@@ -26,6 +37,49 @@ export default function InstalledPacksPanel({
 }: InstalledPacksPanelProps) {
   const [showOpenFallbackModal, setShowOpenFallbackModal] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [profileName, setProfileName] = useState('');
+  const [playingPackId, setPlayingPackId] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+
+  const stopPreview = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setPlayingPackId(null);
+  }, []);
+
+  useEffect(() => () => stopPreview(), [stopPreview]);
+
+  const handlePreview = useCallback(async (pack: InstalledVoicePack) => {
+    if (!modRoot) return;
+    if (playingPackId === pack.id) {
+      stopPreview();
+      return;
+    }
+    stopPreview();
+    try {
+      const clip = await cmd.readPackPreviewClip(modRoot, pack.folderName);
+      const binary = atob(clip.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], { type: clip.mimeType }));
+      blobUrlRef.current = url;
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      setPlayingPackId(pack.id);
+      audio.onended = () => stopPreview();
+      await audio.play();
+    } catch (e) {
+      console.error('Failed to preview local pack:', e);
+      stopPreview();
+    }
+  }, [modRoot, playingPackId, stopPreview]);
 
   const copyMewVoiceUrl = useCallback(async () => {
     try {
@@ -125,6 +179,59 @@ export default function InstalledPacksPanel({
         </div>
       </div>
 
+      {(onSaveProfile || profiles.length > 0) && (
+        <div className="flex-shrink-0 flex flex-wrap items-center gap-2 mb-4 p-2.5 rounded-lg bg-mew-surface border border-mew-highlight/30">
+          <span className="text-xs text-mew-muted font-medium">Profiles:</span>
+          {profiles.length > 0 && onApplyProfile && (
+            <select
+              value={activeProfileId ?? ''}
+              onChange={(e) => {
+                if (e.target.value) onApplyProfile(e.target.value);
+              }}
+              className="px-2 py-1 text-xs bg-mew-bg border border-mew-highlight/50 rounded"
+            >
+              <option value="">Custom loadout</option>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+          {activeProfileId && onDeleteProfile && (
+            <button
+              onClick={() => onDeleteProfile(activeProfileId)}
+              className="px-2 py-1 text-xs text-red-400/70 hover:text-red-400"
+              title="Delete active profile"
+            >
+              Delete
+            </button>
+          )}
+          {onSaveProfile && (
+            <div className="flex items-center gap-1.5 ml-auto">
+              <input
+                type="text"
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                placeholder="Profile name..."
+                className="w-36 px-2 py-1 text-xs bg-mew-bg border border-mew-highlight/50 rounded"
+              />
+              <button
+                onClick={() => {
+                  if (!profileName.trim()) return;
+                  onSaveProfile(profileName);
+                  setProfileName('');
+                }}
+                disabled={!profileName.trim()}
+                className="px-2.5 py-1 text-xs bg-mew-highlight/50 hover:bg-mew-accent hover:text-white rounded disabled:opacity-40"
+              >
+                Save Loadout
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 overflow-y-auto">
       {packs.length === 0 ? (
         <div className="text-center py-12 border border-dashed border-mew-highlight/30 rounded-lg">
@@ -145,6 +252,8 @@ export default function InstalledPacksPanel({
             <PackRow
               key={pack.id}
               pack={pack}
+              isPlaying={playingPackId === pack.id}
+              onPreview={() => handlePreview(pack)}
               onToggle={() => onToggle(pack.id)}
               onSetFrequency={(f) => onSetFrequency(pack.id, f)}
               onUninstall={() => onUninstall(pack.id)}
@@ -197,11 +306,15 @@ export default function InstalledPacksPanel({
 
 function PackRow({
   pack,
+  isPlaying,
+  onPreview,
   onToggle,
   onSetFrequency,
   onUninstall,
 }: {
   pack: InstalledVoicePack;
+  isPlaying: boolean;
+  onPreview: () => void;
   onToggle: () => void;
   onSetFrequency: (freq: number) => void;
   onUninstall: () => void;
@@ -263,6 +376,21 @@ function PackRow({
           <span className="text-mew-muted/40">{pack.folderName}</span>
         </div>
       </div>
+
+      {/* Preview local clip */}
+      {!pack.isBasePack && (
+        <button
+          onClick={onPreview}
+          className={`px-2 py-1 text-xs rounded border flex-shrink-0 mt-1 transition-colors ${
+            isPlaying
+              ? 'bg-mew-accent text-white border-mew-accent'
+              : 'border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20'
+          }`}
+          title="Preview a clip from this pack"
+        >
+          {isPlaying ? 'Stop' : 'Preview'}
+        </button>
+      )}
 
       {/* Frequency */}
       <div className="flex items-center gap-1.5 flex-shrink-0 mt-1">

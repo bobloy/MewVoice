@@ -50,6 +50,11 @@ function App() {
         <InstalledPacksPanel
           packs={state.packs}
           modRoot={state.mewtatorModRoot}
+          profiles={state.profiles}
+          activeProfileId={state.activeProfileId}
+          onSaveProfile={app.saveProfile}
+          onApplyProfile={app.applyProfile}
+          onDeleteProfile={app.deleteProfile}
           onToggle={app.togglePack}
           onSetFrequency={app.setFrequency}
           onImport={app.importZip}

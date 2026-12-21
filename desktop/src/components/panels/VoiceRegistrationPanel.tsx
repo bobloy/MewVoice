@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { InstalledVoicePack } from '@/types/manager';
 import { buildVoicePatch, computeSpawnDistribution } from '@/lib/patchBuilder';
+import { resolveVoiceConfig } from '@/lib/resolver';
 
 interface VoiceRegistrationPanelProps {
   packs: InstalledVoicePack[];
@@ -19,7 +20,8 @@ export default function VoiceRegistrationPanel({
   onRegenerate,
   onSetFrequency,
 }: VoiceRegistrationPanelProps) {
-  const enabledPacks = packs.filter((p) => p.isEnabled);
+  const resolved = useMemo(() => resolveVoiceConfig(packs, mutedBasePacks), [packs, mutedBasePacks]);
+  const enabledPacks = resolved.enabledPacks;
   const patchContent = useMemo(() => buildVoicePatch(packs, mutedBasePacks), [packs, mutedBasePacks]);
   const distribution = useMemo(() => computeSpawnDistribution(packs), [packs]);
 
@@ -65,6 +67,22 @@ export default function VoiceRegistrationPanel({
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto">
+      {/* Resolver conflicts & warnings */}
+      {(resolved.conflicts.length > 0 || resolved.warnings.length > 0) && (
+        <div className="mb-4 space-y-2">
+          {resolved.conflicts.map((c, idx) => (
+            <div key={`c-${idx}`} className="px-3 py-2 rounded bg-red-900/20 border border-red-700/40 text-xs text-red-200">
+              Conflict: {c.reason}
+            </div>
+          ))}
+          {resolved.warnings.map((w, idx) => (
+            <div key={`w-${idx}`} className="px-3 py-2 rounded bg-amber-900/20 border border-amber-700/40 text-xs text-amber-200">
+              Warning: {w.message}
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Spawn distribution table */}
       {enabledPacks.length > 0 ? (
         <div className="mb-6">

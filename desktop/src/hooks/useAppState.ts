@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { AppState, InstalledVoicePack } from '@/types/manager';
-import { createDefaultState } from '@/types/manager';
-import { buildVoicePatch, hashPatchContent } from '@/lib/patchBuilder';
+import { createDefaultState, migrateAppState } from '@/types/manager';
+import type { VoiceProfile } from '@/types/manager';
+import { buildVoicePatch, mergeVoicePatch, hashPatchContent } from '@/lib/patchBuilder';
 import * as cmd from '@/lib/commands';
 
 export function useAppState() {
@@ -16,9 +17,7 @@ export function useAppState() {
     cmd
       .loadState()
       .then((s) => {
-        // Backfill mutedBasePacks for states saved before this field existed
-        if (!s.mutedBasePacks) s.mutedBasePacks = [];
-        setState(s);
+        setState(migrateAppState(s));
         setLoading(false);
       })
       .catch(() => {
@@ -93,8 +92,59 @@ export function useAppState() {
       const muted = s.mutedBasePacks.includes(packId)
         ? s.mutedBasePacks.filter((id) => id !== packId)
         : [...s.mutedBasePacks, packId];
-      return { ...s, mutedBasePacks: muted };
+      return { ...s, mutedBasePacks: muted, activeProfileId: null };
     });
+  }, []);
+
+  const saveProfile = useCallback((name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setState((s) => {
+      const id = `profile_${Date.now()}`;
+      const profile: VoiceProfile = {
+        id,
+        name: trimmed,
+        enabledPackIds: s.packs.filter((p) => p.isEnabled && !p.isBasePack).map((p) => p.id),
+        frequencies: Object.fromEntries(s.packs.map((p) => [p.id, p.frequency])),
+        mutedBasePacks: [...s.mutedBasePacks],
+        updatedAt: new Date().toISOString(),
+      };
+      return {
+        ...s,
+        profiles: [...s.profiles.filter((p) => p.name.toLowerCase() !== trimmed.toLowerCase()), profile],
+        activeProfileId: id,
+      };
+    });
+  }, []);
+
+  const applyProfile = useCallback((profileId: string) => {
+    setState((s) => {
+      const profile = s.profiles.find((p) => p.id === profileId);
+      if (!profile) return s;
+      const enabledSet = new Set(profile.enabledPackIds);
+      return {
+        ...s,
+        packs: s.packs.map((p) =>
+          p.isBasePack
+            ? p
+            : {
+                ...p,
+                isEnabled: enabledSet.has(p.id),
+                frequency: profile.frequencies[p.id] ?? p.frequency,
+              },
+        ),
+        mutedBasePacks: [...profile.mutedBasePacks],
+        activeProfileId: profile.id,
+      };
+    });
+  }, []);
+
+  const deleteProfile = useCallback((profileId: string) => {
+    setState((s) => ({
+      ...s,
+      profiles: s.profiles.filter((p) => p.id !== profileId),
+      activeProfileId: s.activeProfileId === profileId ? null : s.activeProfileId,
+    }));
   }, []);
 
   const regeneratePatch = useCallback(async () => {
@@ -103,9 +153,11 @@ export function useAppState() {
       return;
     }
     try {
-      const content = buildVoicePatch(state.packs, state.mutedBasePacks);
-      await cmd.writeVoicePatch(state.mewtatorModRoot, content);
-      const hash = await hashPatchContent(content);
+      const managedContent = buildVoicePatch(state.packs, state.mutedBasePacks);
+      const existing = await cmd.readVoicePatch(state.mewtatorModRoot).catch(() => null);
+      const merged = mergeVoicePatch(existing, managedContent);
+      await cmd.writeVoicePatch(state.mewtatorModRoot, merged);
+      const hash = await hashPatchContent(managedContent);
       setState((s) => ({ ...s, lastPatchHash: hash }));
       setPatchDirty(false);
       setError(null);
@@ -202,6 +254,9 @@ export function useAppState() {
     togglePack,
     setFrequency,
     toggleMuteBasePack,
+    saveProfile,
+    applyProfile,
+    deleteProfile,
     regeneratePatch,
     importZip,
     installPublishedPack,

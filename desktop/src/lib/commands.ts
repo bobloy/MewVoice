@@ -1,6 +1,21 @@
 import type { AppState, InstalledVoicePack } from '@/types/manager';
-import { createDefaultState } from '@/types/manager';
-import type { CommunityLibraryFilters, CommunityLibraryResult } from '@/types/library';
+import { createDefaultState, migrateAppState } from '@/types/manager';
+import type { CommunityLibraryFilters, CommunityLibraryResult, PackDownloadProgress } from '@/types/library';
+
+/**
+ * Typed error raised when a Tauri IPC command rejects.
+ */
+export class TauriCommandError extends Error {
+  readonly command: string;
+  readonly cause?: unknown;
+
+  constructor(command: string, message: string, cause?: unknown) {
+    super(message);
+    this.name = 'TauriCommandError';
+    this.command = command;
+    this.cause = cause;
+  }
+}
 
 /**
  * Check if we're running inside the Tauri webview (vs. a plain browser).
@@ -13,13 +28,14 @@ function isTauri(): boolean {
 const WEB_API_BASE = '/api';
 const REMOTE_API_BASE = 'https://mewvoice.com/api';
 
-/**
- * Lazy-import invoke to avoid crashing when Tauri isn't available.
- * TODO: Handle Tauri invoke errors gracefully (e.g., wrap in a Try/Catch and surface typed error results) instead of relying on uncaught promise rejections.
- */
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke } = await import('@tauri-apps/api/core');
-  return invoke<T>(cmd, args);
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new TauriCommandError(cmd, message, err);
+  }
 }
 
 // ── State persistence ──
@@ -27,7 +43,7 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 export async function loadState(): Promise<AppState> {
   if (!isTauri()) return createDefaultState();
   const json = await tauriInvoke<string>('load_state');
-  return JSON.parse(json);
+  return migrateAppState(JSON.parse(json));
 }
 
 export async function saveState(state: AppState): Promise<void> {
@@ -39,10 +55,8 @@ export async function saveState(state: AppState): Promise<void> {
 
 export async function pickFolder(): Promise<string | null> {
   if (!isTauri()) {
-    // In browser mode, prompt for a path string
     return window.prompt('Enter mod folder path:');
   }
-  // Use the frontend dialog plugin directly
   const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({ directory: true, multiple: false });
   return selected;
@@ -53,7 +67,17 @@ export async function validateModPath(path: string): Promise<boolean> {
   return tauriInvoke<boolean>('validate_mod_path', { path });
 }
 
+export async function detectModPaths(): Promise<string[]> {
+  if (!isTauri()) return [];
+  return tauriInvoke<string[]>('detect_mod_paths');
+}
+
 // ── Patch generation ──
+
+export async function readVoicePatch(modRoot: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  return tauriInvoke<string | null>('read_voice_patch', { modRoot });
+}
 
 export async function writeVoicePatch(
   modRoot: string,
@@ -85,7 +109,7 @@ export async function uninstallPack(
   await tauriInvoke('uninstall_pack', { modRoot, folderName });
 }
 
-// ── Scanning ──
+// ── Scanning & local preview ──
 
 export async function scanInstalledPacks(
   modRoot: string,
@@ -95,11 +119,29 @@ export async function scanInstalledPacks(
   return JSON.parse(json);
 }
 
+export async function readPackPreviewClip(
+  modRoot: string,
+  folderName: string,
+): Promise<{ fileName: string; mimeType: string; dataBase64: string }> {
+  if (!isTauri()) throw new Error('Local audio preview requires the desktop app');
+  const json = await tauriInvoke<string>('read_pack_preview_clip', { modRoot, folderName });
+  return JSON.parse(json);
+}
+
 // ── Community library (desktop-safe path via Tauri invoke) ──
 
-function buildLibraryQuery(filters: CommunityLibraryFilters, offset: number, limit: number): string {
+function buildLibraryQuery(
+  filters: CommunityLibraryFilters,
+  offset: number,
+  limit: number,
+  cursor?: string | null,
+): string {
   const params = new URLSearchParams();
-  params.set('offset', String(offset));
+  if (cursor) {
+    params.set('cursor', cursor);
+  } else {
+    params.set('offset', String(offset));
+  }
   params.set('limit', String(limit));
   params.set('sort', filters.sort);
   if (filters.q) params.set('q', filters.q);
@@ -111,6 +153,7 @@ export async function listCommunityPacks(
   filters: CommunityLibraryFilters,
   offset = 0,
   limit = 20,
+  cursor?: string | null,
 ): Promise<CommunityLibraryResult> {
   if (isTauri()) {
     const json = await tauriInvoke<string>('list_remote_packs', {
@@ -119,11 +162,12 @@ export async function listCommunityPacks(
       gender: filters.gender,
       offset,
       limit,
+      cursor: cursor ?? null,
     });
     return JSON.parse(json);
   }
 
-  const query = buildLibraryQuery(filters, offset, limit);
+  const query = buildLibraryQuery(filters, offset, limit, cursor);
   const response = await fetch(`${WEB_API_BASE}/voicepacks?${query}`);
   if (!response.ok) throw new Error('Failed to load community packs');
   return response.json();
@@ -140,4 +184,14 @@ export async function installPublishedPack(packId: string, modRoot: string): Pro
   }
   const json = await tauriInvoke<string>('download_and_install_pack', { packId, modRoot });
   return JSON.parse(json);
+}
+
+export async function onPackDownloadProgress(
+  handler: (progress: PackDownloadProgress) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen<PackDownloadProgress>('pack-download-progress', (event) => {
+    handler(event.payload);
+  });
 }
