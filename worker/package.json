@@ -14,7 +14,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "hono": "^4.12.9",
+    "hono": "^5.0.3",
     "jose": "^6.2.2",
     "jszip": "^3.10.1"
   },
