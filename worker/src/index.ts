@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import type { Env } from './types';
 import { authRoutes } from './routes/auth';
 import { voicepackRoutes } from './routes/voicepacks';
+import { cleanupExpiredBuilds } from './lib/cleanup';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -19,6 +20,7 @@ app.use('/api/*', cors({
   credentials: true,
   allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowHeaders: ['Content-Type'],
+  exposeHeaders: ['X-MewVoice-SHA256'],
 }));
 
 // Security headers on every response
@@ -37,4 +39,12 @@ app.route('/api/voicepacks', voicepackRoutes);
 // Health check
 app.get('/api/health', (c) => c.json({ status: 'ok', version: '1.0.0' }));
 
-export default app;
+export { app };
+
+export default {
+  fetch: app.fetch,
+  // Daily cron (see wrangler.json): purge unpublished builds past their 7-day download window.
+  scheduled: async (_event: ScheduledEvent, env: Env, ctx: ExecutionContext) => {
+    ctx.waitUntil(cleanupExpiredBuilds(env));
+  },
+};

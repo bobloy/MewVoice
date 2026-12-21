@@ -31,5 +31,8 @@
   ],
   "vars": {
     "SITE_ORIGIN": "https://mewvoice.com"
+  },
+  "triggers": {
+    "crons": ["0 4 * * *"]
   }
 }

@@ -4,13 +4,23 @@ import { VALID_ACTIONS, RECOMMENDED_CLIPS, packRowToMeta } from '../types';
 import { validateWav } from '../lib/wav';
 import { buildVoicePackZip, listWavFiles, extractFile, MEWVOICE_TOOL_VERSION } from '../lib/zip';
 import { getCurrentUser, requireUser } from './auth';
+import { rateLimit } from '../lib/rateLimit';
+import { encodePackCursor, decodePackCursor } from '../lib/cursor';
 
 export const voicepackRoutes = new Hono<{ Bindings: Env }>();
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 
+/** Hex-encoded SHA-256 of a buffer, used so clients can verify downloads. */
+async function sha256Hex(data: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const SHA256_HEADER = 'X-MewVoice-SHA256';
+
 /** Build a voice pack from uploaded WAV clips */
-voicepackRoutes.post('/build', async (c) => {
+voicepackRoutes.post('/build', rateLimit({ bucket: 'build', limit: 10, windowMs: 10 * 60_000 }), async (c) => {
   const contentLength = parseInt(c.req.header('content-length') || '0');
   if (contentLength > MAX_UPLOAD_BYTES) {
     return c.json({ detail: 'Upload too large (max 50 MB)' }, 413);
@@ -104,9 +114,13 @@ voicepackRoutes.post('/build', async (c) => {
   // Build ZIP in memory
   const zipBuffer = await buildVoicePackZip(packName, metadata, wavFiles);
 
-  // Upload to R2
+  // Upload to R2 (with a checksum clients can verify after download)
+  const sha256 = await sha256Hex(zipBuffer);
   const r2Key = `builds/${buildId}.zip`;
-  await c.env.PACKS_BUCKET.put(r2Key, zipBuffer);
+  await c.env.PACKS_BUCKET.put(r2Key, zipBuffer, {
+    httpMetadata: { contentType: 'application/zip' },
+    customMetadata: { sha256 },
+  });
 
   // Store build metadata in D1 (unpublished)
   await c.env.DB.prepare(
@@ -121,6 +135,7 @@ voicepackRoutes.post('/build', async (c) => {
     packName,
     downloadUrl: `/api/voicepacks/${buildId}/download`,
     tool_version: MEWVOICE_TOOL_VERSION,
+    sha256,
   });
 });
 
@@ -141,16 +156,17 @@ voicepackRoutes.get('/:buildId/download', async (c) => {
   const obj = await c.env.PACKS_BUCKET.get(row.r2_key);
   if (!obj) return c.json({ detail: 'Voice pack not found' }, 404);
 
-  return new Response(obj.body, {
-    headers: {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename="mewgenics_voicepack_${buildId}.zip"`,
-    },
-  });
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename="mewgenics_voicepack_${buildId}.zip"`,
+  };
+  if (obj.customMetadata?.sha256) headers[SHA256_HEADER] = obj.customMetadata.sha256;
+
+  return new Response(obj.body, { headers });
 });
 
 /** Publish a built voice pack to the community library */
-voicepackRoutes.post('/:buildId/publish', async (c) => {
+voicepackRoutes.post('/:buildId/publish', rateLimit({ bucket: 'publish', limit: 10, windowMs: 10 * 60_000 }), async (c) => {
   let user;
   try {
     user = await requireUser(c);
@@ -163,14 +179,15 @@ voicepackRoutes.post('/:buildId/publish', async (c) => {
   const row = await c.env.DB.prepare('SELECT r2_key FROM packs WHERE id = ? AND published = 0').bind(buildId).first<{ r2_key: string }>();
   if (!row) return c.json({ detail: 'Build not found' }, 404);
 
-  // Copy from builds/ to library/ in R2
-  // TODO: Use R2's native copy feature if/when available, or stream the data instead of buffering the entire ZIP into worker memory.
+  // Copy from builds/ to library/ in R2 by streaming the body (no full-ZIP buffering in Worker memory)
   const buildObj = await c.env.PACKS_BUCKET.get(row.r2_key);
   if (!buildObj) return c.json({ detail: 'Build not found in storage' }, 404);
-  const zipData = await buildObj.arrayBuffer();
 
   const libraryKey = `library/${buildId}.zip`;
-  await c.env.PACKS_BUCKET.put(libraryKey, zipData);
+  await c.env.PACKS_BUCKET.put(libraryKey, buildObj.body, {
+    httpMetadata: buildObj.httpMetadata,
+    customMetadata: buildObj.customMetadata,
+  });
 
   // Update D1: mark as published, set ownership and initial score
   await c.env.DB.prepare(
@@ -214,6 +231,7 @@ voicepackRoutes.get('/', async (c) => {
   const limit = Math.min(100, Math.max(1, parseInt(c.req.query('limit') || '20') || 20));
   const sortRaw = c.req.query('sort') || 'newest';
   const sort = sortRaw === 'top' ? 'top' : 'newest';
+  const cursor = decodePackCursor(c.req.query('cursor'), sort);
   const q = (c.req.query('q') || '').slice(0, 100);
   const genderRaw = c.req.query('gender') || 'all';
   const gender = ['male', 'female', 'all'].includes(genderRaw) ? genderRaw : 'all';
@@ -245,31 +263,61 @@ voicepackRoutes.get('/', async (c) => {
   }
 
   const whereClause = conditions.join(' AND ');
-  const orderClause = sort === 'top' ? 'p.score DESC, p.created_at DESC' : 'p.created_at DESC';
+  const orderClause = sort === 'top'
+    ? 'p.score DESC, p.created_at DESC, p.id DESC'
+    : 'p.created_at DESC, p.id DESC';
 
-  // Count total matching
+  // Count total matching (before the keyset condition so `total` stays stable across pages)
   const countResult = await c.env.DB.prepare(`SELECT COUNT(*) as total FROM packs p WHERE ${whereClause}`)
     .bind(...params)
     .first<{ total: number }>();
   const total = countResult?.total || 0;
 
-  // Fetch page with optional user vote join
-  // TODO: Consider keyset/cursor-based pagination instead of OFFSET for better performance as the library grows.
+  // Keyset pagination: when a valid cursor is supplied, seek past the last row of the previous page
+  // instead of scanning OFFSET rows. Falls back to OFFSET when no/invalid cursor (backward compatible).
+  const pageParams = [...params];
+  let pageWhere = whereClause;
+  if (cursor) {
+    if (sort === 'top') {
+      pageWhere += ' AND (p.score < ? OR (p.score = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))';
+      pageParams.push(cursor.score as number, cursor.score as number, cursor.createdAt, cursor.createdAt, cursor.id);
+    } else {
+      pageWhere += ' AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))';
+      pageParams.push(cursor.createdAt, cursor.createdAt, cursor.id);
+    }
+  }
+
+  // Fetch limit + 1 rows to detect whether another page exists
   const steamId = user?.steam_id || '';
   const query = `
     SELECT p.*, v.vote as user_vote
     FROM packs p
     LEFT JOIN votes v ON v.pack_id = p.id AND v.steam_id = ?
-    WHERE ${whereClause}
+    WHERE ${pageWhere}
     ORDER BY ${orderClause}
-    LIMIT ? OFFSET ?
+    LIMIT ? ${cursor ? '' : 'OFFSET ?'}
   `;
+  const queryParams: (string | number)[] = [steamId, ...pageParams, limit + 1];
+  if (!cursor) queryParams.push(offset);
 
   const result = await c.env.DB.prepare(query)
-    .bind(steamId, ...params, limit, offset)
+    .bind(...queryParams)
     .all<PackRowWithVote>();
 
-  let packs = (result.results || []).map(packRowToMeta);
+  const rows = result.results || [];
+  const hasMoreRows = rows.length > limit;
+  const pageRows = hasMoreRows ? rows.slice(0, limit) : rows;
+  const lastRow = pageRows[pageRows.length - 1];
+  const nextCursor = hasMoreRows && lastRow
+    ? encodePackCursor({
+        sort,
+        createdAt: lastRow.created_at,
+        id: lastRow.id,
+        ...(sort === 'top' ? { score: lastRow.score } : {}),
+      })
+    : null;
+
+  let packs = pageRows.map(packRowToMeta);
 
   // Client-side filter for hasRecommended (uses JSON clip_counts)
   if (hasRecommended) {
@@ -289,7 +337,8 @@ voicepackRoutes.get('/', async (c) => {
   const response = c.json({
     packs,
     total,
-    hasMore: offset + limit < total,
+    hasMore: hasMoreRows,
+    nextCursor,
   });
 
   // Cache anonymous responses; TTL is configurable via CACHE_TTL_SECONDS env var (default 60 s).
@@ -305,7 +354,7 @@ voicepackRoutes.get('/', async (c) => {
 });
 
 /** Vote on a voice pack */
-voicepackRoutes.post('/:packId/vote', async (c) => {
+voicepackRoutes.post('/:packId/vote', rateLimit({ bucket: 'vote', limit: 60, windowMs: 60_000 }), async (c) => {
   let user;
   try {
     user = await requireUser(c);
@@ -349,7 +398,7 @@ voicepackRoutes.post('/:packId/vote', async (c) => {
 });
 
 /** Preview a random WAV clip from a published pack */
-voicepackRoutes.get('/:packId/preview', async (c) => {
+voicepackRoutes.get('/:packId/preview', rateLimit({ bucket: 'preview', limit: 120, windowMs: 60_000 }), async (c) => {
   const packId = c.req.param('packId');
   const actionFilter = c.req.query('action') || '';
 
@@ -398,12 +447,13 @@ voicepackRoutes.get('/:packId/download-published', async (c) => {
   const obj = await c.env.PACKS_BUCKET.get(row.r2_key);
   if (!obj) return c.json({ detail: 'Not found' }, 404);
 
-  return new Response(obj.body, {
-    headers: {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename="mewgenics_voicepack_${packId}.zip"`,
-    },
-  });
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename="mewgenics_voicepack_${packId}.zip"`,
+  };
+  if (obj.customMetadata?.sha256) headers[SHA256_HEADER] = obj.customMetadata.sha256;
+
+  return new Response(obj.body, { headers });
 });
 
 /** Delete a published voice pack (owner only) */

@@ -3,11 +3,14 @@ import type { Env, JwtPayload } from '../types';
 import { createJwtToken, verifyJwtToken, getCookieValue, COOKIE_NAME, COOKIE_MAX_AGE } from '../lib/jwt';
 import { buildSteamOpenIdParams, verifySteamOpenId, fetchSteamProfile, STEAM_OPENID_URL } from '../lib/steam';
 import { setCookie, deleteCookie } from 'hono/cookie';
+import { rateLimit } from '../lib/rateLimit';
 
 export const authRoutes = new Hono<{ Bindings: Env }>();
 
+const steamAuthLimit = rateLimit({ bucket: 'steam-auth', limit: 20, windowMs: 5 * 60_000 });
+
 /** Redirect to Steam's OpenID login page (or dev bypass) */
-authRoutes.get('/steam/login', async (c) => {
+authRoutes.get('/steam/login', steamAuthLimit, async (c) => {
   const env = c.env;
 
   // Dev bypass: only active when running locally (non-HTTPS). Setting
@@ -33,7 +36,7 @@ authRoutes.get('/steam/login', async (c) => {
 });
 
 /** Handle Steam's OpenID callback */
-authRoutes.get('/steam/callback', async (c) => {
+authRoutes.get('/steam/callback', steamAuthLimit, async (c) => {
   const env = c.env;
   const queryParams: Record<string, string> = {};
   for (const [key, value] of new URL(c.req.url).searchParams) {

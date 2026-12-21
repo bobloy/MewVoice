@@ -11,6 +11,9 @@ import { generateVoiceGon } from './gon';
  */
 export const MEWVOICE_TOOL_VERSION = '0.3.0';
 
+/** Matches the 50 MB upload cap on POST /api/voicepacks/build to keep Worker memory bounded. */
+export const MAX_PACK_ZIP_BYTES = 50 * 1024 * 1024;
+
 export interface BuildMetadata {
   name: string;
   author: string;
@@ -71,6 +74,9 @@ export async function buildVoicePackZip(
  * List WAV files in a ZIP, optionally filtered by action prefix.
  */
 export async function listWavFiles(zipData: ArrayBuffer, actionFilter?: string): Promise<string[]> {
+  if (zipData.byteLength > MAX_PACK_ZIP_BYTES) {
+    throw new Error('ZIP exceeds maximum allowed size');
+  }
   const zip = await JSZip.loadAsync(zipData);
   const wavFiles: string[] = [];
 
@@ -88,10 +94,12 @@ export async function listWavFiles(zipData: ArrayBuffer, actionFilter?: string):
 }
 
 /**
- * Extract a single file from a ZIP.
- * TODO: Consider migrating to a streaming ZIP parser if pack sizes increase, to reduce memory pressure in the Cloudflare Worker.
+ * Extract a single file from a ZIP (bounded by MAX_PACK_ZIP_BYTES).
  */
 export async function extractFile(zipData: ArrayBuffer, filePath: string): Promise<ArrayBuffer> {
+  if (zipData.byteLength > MAX_PACK_ZIP_BYTES) {
+    throw new Error('ZIP exceeds maximum allowed size');
+  }
   const zip = await JSZip.loadAsync(zipData);
   const file = zip.file(filePath);
   if (!file) throw new Error(`File not found in ZIP: ${filePath}`);
