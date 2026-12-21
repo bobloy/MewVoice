@@ -1,6 +1,6 @@
 [package]
 name = "mewvoice-desktop"
-version = "0.3.0"
+version = "0.4.0"
 description = "MewVoice - Voice Pack Manager for Mewgenics"
 authors = ["MewVoice"]
 license = ""

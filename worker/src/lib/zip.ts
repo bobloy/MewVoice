@@ -9,7 +9,7 @@ import { generateVoiceGon } from './gon';
  * Updated by scripts/bump-version.js alongside the desktop app version.
  * The desktop app uses this to verify compatibility when loading a pack.
  */
-export const MEWVOICE_TOOL_VERSION = '0.3.0';
+export const MEWVOICE_TOOL_VERSION = '0.4.0';
 
 /** Matches the 50 MB upload cap on POST /api/voicepacks/build to keep Worker memory bounded. */
 export const MAX_PACK_ZIP_BYTES = 50 * 1024 * 1024;
