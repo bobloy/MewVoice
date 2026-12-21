@@ -2,6 +2,12 @@ name: 'reputation'
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to submit (e.g. MewVoice-v0.4.0)'
+        required: true
+        type: string
 
 # Only runs when a draft is promoted to a real release, so every submission
 # corresponds to a binary that was actually shipped.
@@ -15,8 +21,10 @@ jobs:
         id: hash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          gh release download "${{ github.event.release.tag_name }}" \
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          gh release download "$TAG" \
             --repo "${{ github.repository }}" \
             --pattern "*.sha256" \
             --dir "$RUNNER_TEMP"
@@ -61,9 +69,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         if: env.VT_API_KEY != ''
         run: |
-          tag="${{ github.event.release.tag_name }}"
+          tag="${{ steps.hash.outputs.tag }}"
 
-          # Submit each artifact to VirusTotal
+          # Submit each artifact to VirusTotal (files > 32 MB require /files/upload_url)
           while IFS=: read -r hash name; do
             [ -z "$hash" ] && continue
             echo "--- Checking $name ($hash) ---"
@@ -81,11 +89,35 @@ jobs:
                 --pattern "$name" \
                 --dir "$RUNNER_TEMP"
 
-              analysis_id=$(curl -s \
+              file_path="$RUNNER_TEMP/$name"
+              file_size=$(stat -c%s "$file_path")
+              upload_url="https://www.virustotal.com/api/v3/files"
+
+              if [ "$file_size" -gt 33554432 ]; then
+                echo "File is ${file_size} bytes (> 32 MB) — requesting large-file upload URL..."
+                url_resp=$(curl -sS -w $'\n%{http_code}' \
+                  -H "x-apikey: $VT_API_KEY" \
+                  "https://www.virustotal.com/api/v3/files/upload_url")
+                url_status="${url_resp##*$'\n'}"
+                url_body="${url_resp%$'\n'*}"
+                if [ "$url_status" != "200" ]; then
+                  echo "::error::Failed to obtain VT upload URL (HTTP $url_status): $url_body"
+                  exit 1
+                fi
+                upload_url=$(echo "$url_body" | jq -r '.data')
+              fi
+
+              resp=$(curl -sS -w $'\n%{http_code}' \
                 -H "x-apikey: $VT_API_KEY" \
-                -F "file=@$RUNNER_TEMP/$name" \
-                "https://www.virustotal.com/api/v3/files" \
-                | jq -r '.data.id')
+                -F "file=@$file_path" \
+                "$upload_url")
+              status="${resp##*$'\n'}"
+              body="${resp%$'\n'*}"
+              if [ "$status" != "200" ]; then
+                echo "::error::VirusTotal upload failed for $name (HTTP $status): $body"
+                exit 1
+              fi
+              analysis_id=$(echo "$body" | jq -r '.data.id')
               echo "Queued. Analysis ID: $analysis_id"
             fi
 
@@ -94,7 +126,7 @@ jobs:
 
       - name: Write job summary
         run: |
-          tag="${{ github.event.release.tag_name }}"
+          tag="${{ steps.hash.outputs.tag }}"
           cat >> "$GITHUB_STEP_SUMMARY" << EOF
           ## Release Checksums
 
