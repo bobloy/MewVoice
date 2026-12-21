@@ -1,0 +1,138 @@
+# MewVoice Voice Pack Specification
+
+**Spec Version:** 1.0  
+**MewVoice Release:** v0.4.0  
+**Compatible Game Versions:** Mewgenics 1.0, 1.1, 1.2+ (via Mewtator)
+
+This document defines the canonical format, audio requirements, metadata files,
+patch semantics, and integrity guarantees for MewVoice voice packs.
+
+---
+
+## 1. Installed Mod Folder Layout
+
+MewVoice Desktop manages a single Mewtator mod subfolder at `<mod_root>/MewVoice/`:
+
+```text
+<mod_root>/MewVoice/
+├── description.json              # Mewtator mod metadata
+├── modinfo.gon                   # Required by Mewgenics 1.2+
+├── data/
+│   └── catgen.gon.patch          # Merged voice registrations (marker-managed)
+└── audio/
+    └── voices/
+        ├── <pack_id>.gon         # Voice set definition
+        └── <pack_id>/
+            ├── normal1.wav
+            ├── hit1.wav
+            └── ...
+```
+
+- `description.json` and `modinfo.gon` are created automatically on install,
+  patch write, and folder scan if missing. **Existing files are never overwritten**,
+  so custom user overrides are preserved.
+
+### `modinfo.gon` (Mewgenics 1.2+)
+
+Starting with Mewgenics 1.2, the game refuses to load mod folders without a
+`modinfo.gon` file declaring compatible game versions. MewVoice emits:
+
+```gon
+requires_version [1.0 1.1 1.2]
+```
+
+This list form matches Mewtator's official example mod and covers both stable
+(1.0 / 1.1) and 1.2+ game versions.
+
+---
+
+## 2. Downloadable Voice Pack ZIP Format
+
+Packs built by the MewVoice Worker (`POST /api/voicepacks/build`) contain:
+
+```text
+<zip root>/
+├── description.json              # Master mod metadata
+├── modinfo.gon                   # requires_version [1.0 1.1 1.2]
+├── metadata_<pack_id>.json       # Pack-specific metadata & tool_version
+└── audio/
+    └── voices/
+        ├── <pack_id>.gon         # Generated GON definition
+        └── <pack_id>/
+            └── <action><N>.wav   # Mono 16-bit 44100 Hz PCM WAV clips
+```
+
+### `metadata_<pack_id>.json`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `name` | string | Display name (max 50 chars) |
+| `author` | string | Author name (max 50 chars) |
+| `gender` | `"male" \| "female"` | Sets `distinctly_female true` when `"female"` |
+| `description` | string | Summary (max 200 chars) |
+| `pack_name` | string | Filesystem folder & voice set ID (`custom_<slug>_<buildId>`) |
+| `build_id` | string | 8-char unique build ID |
+| `clip_counts` | object | Map of action name to clip count |
+| `created_at` | string | ISO-8601 build timestamp |
+| `tool_version` | string | MewVoice version that built the pack (semver compatibility check) |
+
+---
+
+## 3. Actions & Fallback Rules
+
+Supported voice actions (9 total):
+
+| Action | Core? | Recommended Clips | Notes |
+| --- | --- | --- | --- |
+| `Normal` | Yes | 4 | Also used as fallback for missing actions |
+| `Hit` | Yes | 5 | Damage reactions |
+| `Angry` | Yes | 4 | Hostile / combat |
+| `Happy` | Yes | 4 | Positive reactions |
+| `Death` | Yes | 4 | Death sounds |
+| `Sad` | No | 4 | Falls back to `Normal[0]` if omitted |
+| `Hiss` | No | 4 | Falls back to `Normal[0]` if omitted |
+| `Purr` | No | 4 | Falls back to `Normal[0]` if omitted |
+| `Sing` | No | 1 | Falls back to `Normal[0]`; shorter clips (<= 1.0s) sound best |
+
+Pack IDs used in `catgen.gon.patch` must not contain whitespace, quotes, or brackets (`\s"'{}[]`).
+
+---
+
+## 4. Audio Requirements
+
+- **Encoding:** Uncompressed PCM (`audioFormat = 1`). IEEE float, A-law, and u-law are rejected.
+- **Channels:** Mono (`1` channel).
+- **Sample Rate:** `44100` Hz.
+- **Bit Depth:** `16`-bit integer with TPDF dithering on client export.
+- **Loudness Normalization (client):** ITU-R BS.1770 K-weighted integrated LUFS targeting `-16.0 LUFS` with a `-1.0 dBFS` peak ceiling (`-0.5 dBFS` cap when user boosts volume).
+- **Duration:** `0.05s – 8.0s` in the browser builder; `0.05s – 10.0s` enforced by the Worker API.
+- **Upload Cap:** `50 MB` per pack build.
+- **Local Desktop Scanner:** Counts `.wav`, `.ogg`, and `.mp3` clips by action filename prefix.
+
+---
+
+## 5. `catgen.gon.patch` Merge Semantics
+
+MewVoice writes its registrations inside a marker-delimited managed block:
+
+```gon
+// BEGIN MEWVOICE MANAGED
+voice_sets.append {
+    male1 0
+    custom_cool_cat_abcd1234 2
+}
+// END MEWVOICE MANAGED
+```
+
+- **Non-destructive merging:** Any content outside the `BEGIN` / `END` markers is preserved verbatim when regenerating the patch.
+- **Legacy upgrade:** An unmarked patch containing only a single `voice_sets.append { ... }` block is upgraded automatically to the marked format.
+- **Deterministic resolution:** Entries are sorted alphabetically by voice set ID. Muted base game voices emit weight `0`. If an enabled custom pack shares an ID with a muted base pack, the custom pack wins and the resolver surfaces an explicit conflict explanation.
+
+---
+
+## 6. Compatibility & Integrity
+
+- **Download integrity:** The Worker computes a SHA-256 hex digest when building each ZIP, stores it in R2 custom metadata, and returns it via the `X-MewVoice-SHA256` response header (exposed in CORS). MewVoice Desktop streams downloads and verifies the digest before installing.
+- **Version compatibility:** Desktop compares `metadata_<pack_id>.json`'s `tool_version` against its own version: newer major versions are refused; newer minor versions warn and allow install.
+- **Pagination:** `GET /api/voicepacks` supports opaque keyset cursors (`?cursor=<token>`) with `nextCursor` returned in responses while retaining `?offset=` backward compatibility.
+- **Expired build cleanup:** Unpublished builds are served for 7 days and purged daily from both R2 and D1 via Worker cron (`0 4 * * *`).
