@@ -162,6 +162,10 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
         fs::write(&dest, &data).map_err(|e| e.to_string())?;
     }
 
+    // Ensure description.json (Mewtator) and modinfo.gon (Mewgenics 1.2+) exist even
+    // when auto-sync hasn't written a patch yet.
+    crate::commands::catgen::ensure_mod_metadata(&mewvoice_dir)?;
+
     // Build result JSON matching InstalledVoicePack interface
     let mut result = serde_json::json!({
         "id": voice_set_id,
