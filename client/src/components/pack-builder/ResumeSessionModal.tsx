@@ -13,8 +13,7 @@ export function ResumeSessionModal({ savedAt, onResume, onDiscard }: ResumeSessi
         <h2 className="text-xl font-bold mb-2">Resume previous session?</h2>
         <p className="text-mew-muted text-sm mb-6">
           You have an unsaved recording session from{' '}
-          <span className="text-mew-text">{timeAgo}</span>. Would you like to pick up where you left
-          off, or start fresh?
+          <span className="text-mew-text">{timeAgo}</span>. Pick up where you left off, or start fresh.
         </p>
         <div className="flex flex-col gap-3">
           <button

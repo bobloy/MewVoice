@@ -109,8 +109,6 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
     });
   }, [clip.blob]);
 
-  // ... rest of component ...
-
   const handleAutoTrim = () => {
     if (!buffer) return;
     const thresholdDb = autoThreshold
@@ -123,19 +121,6 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
     setStartTime(s);
     setEndTime(e);
   };
-
-  // ... rest of renders ...
-
-  // Inside render, add button near Volume
-  /*
-     <div className="flex justify-between items-center mb-2">
-       ... Volume Label ...
-       <button onClick={handleAutoTrim} className="text-xs text-mew-accent hover:underline">
-         Auto-Trim Silence
-       </button>
-     </div>
-  */
-
 
   useEffect(() => {
     // Revoke previous preview URL
@@ -179,14 +164,6 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
 
       const url = URL.createObjectURL(wavBlob);
 
-      // Update cache (revoke old if needed, though react effect handles standard revoke)
-      if (previewCache.current) {
-        // modifying state-managed URL will trigger effect cleanup, 
-        // but we want to persist if we just re-use.
-        // Actually, if we setPreviewUrl(cachedUrl), effect runs? 
-        // No, identical state doesn't trigger effect cleanup.
-      }
-
       previewCache.current = { start: startTime, end: endTime, volume: volumeDb, url };
       setPreviewUrl(url);
       setIsPlaying(true);
@@ -215,26 +192,8 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
 
     setIsSaving(true);
     try {
-      // 1. Trim first to get raw range
       const { blob: trimmedBlob, duration } = await trimAudio(buffer, startTime, endTime);
-
-      // 2. Apply volume adjustment and normalization via our converter
-      // We need to import convertToGameWav here or assume onSave handles it.
-      // The prompt implies we should pass the volume to onSave or handle it here.
-      // Since onSave expects an AudioClip (which holds a blob), we should probably burn the volume into the blob here.
-
-      // We need to import 'convertToGameWav' to apply the gain permanently.
-      // Let's dynamically import it or assume it's available or we need to update the import.
-      // The current file doesn't import convertToGameWav. I will update imports in a separate step or just update validation tokens.
-
-      // WAIT: The plan says "Update onSave logic to use the new volume parameter in conversion/processing".
-      // But onSave takes an AudioClip. So we must produce the final Blob HERE.
-      // This file manages the "editing".
-
-      // Let's add the import and use it.
       const { wavBlob } = await convertToGameWav(trimmedBlob, volumeDb);
-
-      // Re-validate the NEW blob
       const validation = validateAudioClip(wavBlob, duration, clip.action);
 
       onSave({
@@ -300,7 +259,7 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
                 className="ml-2 text-[10px] bg-mew-highlight/50 hover:bg-mew-accent hover:text-white text-mew-muted px-2 py-1 rounded transition-colors flex items-center gap-1 h-fit self-end mb-1"
                 title="Reset trim sliders to detected sound"
               >
-                ✨ Auto-Trim
+                Auto-Trim
               </button>
             </div>
             <div className="flex items-center gap-2 text-xs text-mew-muted self-end mb-1">
@@ -426,18 +385,6 @@ function WaveformEditor({ buffer, start, end, gainDb, onStartChange, onEndChange
       // Flatten for safety if clipping, but visualize the height up to canvas limits
       const drawMin = Math.max(-1.5, min);
       const drawMax = Math.min(1.5, max);
-
-      // Map [-1, 1] to [amp, -amp] (canvas Y is inverted)
-      // Actually center is amp. 
-      // y = amp + value * amp * -1? No.
-      // 0 = center = amp.
-      // 1 = top = 0.
-      // -1 = bottom = height.
-      // val ranges -1 to 1.
-      // y = amp - (val * amp)
-
-      // Simplified: height = (max - min) * amp
-      // y start = amp - max * amp
 
       const h = Math.max(1, (drawMax - drawMin) * amp);
       const y = amp - (drawMax * amp);

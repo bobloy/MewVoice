@@ -17,10 +17,9 @@ export function InstructionsPage() {
           <span className="text-mew-text font-medium">Mewgenics</span>.
         </p>
         <p className="text-mew-muted leading-relaxed mt-3">
-          Each cat uses a voice pack — short clips for meowing, getting hit,
-          purring, and more. This app records or accepts your audio, converts it
-          to the correct format, and packages it into a ready-to-install voice
-          pack.
+          Each cat uses a voice pack made of short clips for meowing, taking hits,
+          purring, and more. Record or upload your audio here and MewVoice converts
+          it to the format the game expects and packs it into a ZIP.
         </p>
       </section>
 
@@ -29,36 +28,33 @@ export function InstructionsPage() {
         <h2 className="text-2xl font-bold mb-4">How it works</h2>
         <ol className="space-y-3 text-mew-muted list-decimal list-inside">
           <li>
-            <span className="text-mew-text font-medium">Name your pack</span> —
-            choose a name and gender. Add a description if you want.
+            <span className="text-mew-text font-medium">Name your pack:</span>{' '}
+            pick a name and gender, plus a short description if you want.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Add clips</span> —
-            record with the mic or upload audio files. Clips save automatically.
+            <span className="text-mew-text font-medium">Add clips:</span>{' '}
+            record with your mic or upload audio files. Progress saves automatically.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Preview</span> — use the
-            dice button to hear random pitch variation, similar to in-game
-            playback.
+            <span className="text-mew-text font-medium">Preview:</span> click the
+            dice button to hear random pitch shifts like the game uses.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Build</span> — once all
-            required actions have at least one clip, click Build. Audio is
-            converted, trimmed, normalized, and packaged.
+            <span className="text-mew-text font-medium">Build:</span> once every
+            required action has at least one clip, click Build to convert, trim,
+            normalize, and zip your pack.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Download</span> — you’ll
-            get a ZIP file containing your voice pack.
+            <span className="text-mew-text font-medium">Download:</span> grab the
+            generated ZIP file.
           </li>
           <li>
-            <span className="text-mew-text font-medium">
-              Publish (optional)
-            </span>{' '}
-            — share it in the community library.
+            <span className="text-mew-text font-medium">Publish (optional):</span>{' '}
+            share it in the community library (requires Steam login).
           </li>
           <li>
-            <span className="text-mew-text font-medium">Install</span> — import
-            the ZIP into the MewVoice Desktop app. See below.
+            <span className="text-mew-text font-medium">Install:</span> use
+            MewVoice Desktop (details below).
           </li>
         </ol>
       </section>
@@ -145,12 +141,12 @@ export function InstructionsPage() {
             <span className="text-mew-text">Max clip length:</span>{' '}
             {AUDIO_REQUIREMENTS.maxDurationSec}s
           </li>
-          <li>Silence trimmed</li>
-          <li>Normalized to -20 dBFS</li>
+          <li>Silence trimmed automatically</li>
+          <li>Normalized to -16 LUFS</li>
         </ul>
 
         <p className="text-mew-muted text-xs mt-4">
-          No manual formatting needed.
+          Files are converted automatically when you build.
         </p>
       </section>
 
@@ -170,11 +166,10 @@ export function InstructionsPage() {
             Gender limits which cats can use the pack. Male voices go to male cats, female to female.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Sing clips</span> are
-            not a cat singing a melody — they're a very short meow the game
-            repeats rapidly at different pitches to emulate singing. Keep them
-            under ~0.7s. If you skip Sing, the game uses your first Normal clip
-            as a fallback.
+            <span className="text-mew-text font-medium">Sing clips</span> are not
+            melodies. They are short meows the game repeats at different pitches.
+            Keep them under ~0.7s. If you skip Sing, the game uses your first
+            Normal clip instead.
           </li>
         </ul>
       </section>
@@ -201,7 +196,7 @@ export function InstructionsPage() {
         <h3 className="text-lg font-bold mt-4 mb-2">Setup</h3>
         <ol className="space-y-3 text-mew-muted text-sm list-decimal list-inside mb-4">
           <li>
-            <span className="text-mew-text font-medium">Install Mewtator</span> —
+            <span className="text-mew-text font-medium">Install Mewtator:</span>{' '}
             follow the instructions on the{' '}
             <a
               href="https://www.nexusmods.com/mewgenics/mods/1"
@@ -214,7 +209,7 @@ export function InstructionsPage() {
             to set up the mod loader.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Download MewVoice Desktop</span> —
+            <span className="text-mew-text font-medium">Download MewVoice Desktop:</span>{' '}
             grab the latest release from{' '}
             <a
               href="https://github.com/bobloy/MewVoice/releases"
@@ -236,44 +231,41 @@ export function InstructionsPage() {
             .
           </li>
           <li>
-            <span className="text-mew-text font-medium">Point it at your mods folder</span> —
-            on first launch, the app will ask you to select your Mewtator{' '}
+            <span className="text-mew-text font-medium">Set your mods folder:</span>{' '}
+            open <span className="text-mew-text font-medium">Settings</span> and click{' '}
+            <span className="text-mew-text font-medium">Auto-Detect</span>, or{' '}
+            <span className="text-mew-text font-medium">Browse</span> to your Mewtator{' '}
             <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">mods</code>{' '}
-            directory.
+            folder.
           </li>
         </ol>
 
         <h3 className="text-lg font-bold mt-4 mb-2">Installing packs</h3>
         <ol className="space-y-3 text-mew-muted text-sm list-decimal list-inside mb-4">
           <li>
-            <span className="text-mew-text font-medium">Download voice packs</span> —
-            build your own above or grab one from the community library.
+            <span className="text-mew-text font-medium">Install a pack:</span>{' '}
+            install published packs directly from{' '}
+            <span className="text-mew-text font-medium">Browse Library</span> in the
+            desktop app, or import a downloaded ZIP.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Import the ZIP</span> —
-            open MewVoice Desktop and import the downloaded ZIP file. The app
-            extracts the audio and registers the voice with the game.
+            <span className="text-mew-text font-medium">Enable and adjust:</span>{' '}
+            toggle packs on or off, set spawn weights, and mute base game voices.
           </li>
           <li>
-            <span className="text-mew-text font-medium">Enable and adjust</span> —
-            toggle packs on/off and set spawn frequency. The app writes a single
-            merged patch file so all your packs work together.
-          </li>
-          <li>
-            <span className="text-mew-text font-medium">Launch the game</span> —
-            Mewtator picks up the changes automatically.
+            <span className="text-mew-text font-medium">Regenerate and play:</span>{' '}
+            apply your patch (or enable Auto-Sync in Settings) and launch the game.
           </li>
         </ol>
 
         <div className="mt-4 bg-mew-accent/10 rounded-lg p-4 border border-mew-accent/30">
           <p className="text-mew-accent text-sm font-medium mb-1">Why a desktop app?</p>
           <p className="text-mew-muted text-xs leading-relaxed">
-            The game needs a single merged patch file listing all active voice packs
-            and their spawn weights. MewVoice Desktop manages this automatically —
-            importing, enabling/disabling, adjusting frequency, and muting base
-            game voices all update one{' '}
-            <code className="font-mono">catgen.gon.patch</code>{' '}
-            file without you touching any game files.
+            The game reads one merged patch file listing all active voice packs and
+            their spawn weights. MewVoice Desktop updates that{' '}
+            <code className="font-mono">catgen.gon.patch</code> file automatically
+            when you add packs, change weights, or mute base voices, without touching
+            base game files.
           </p>
         </div>
       </section>
