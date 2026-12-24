@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { InstalledVoicePack, VoiceProfile } from '@/types/manager';
 import * as cmd from '@/lib/commands';
+import { MEWTATOR_URL, MEWVOICE_URL, openExternalUrl } from '@/lib/externalLinks';
 
 interface InstalledPacksPanelProps {
   packs: InstalledVoicePack[];
@@ -15,10 +16,9 @@ interface InstalledPacksPanelProps {
   onImport: (zipPath: string) => void;
   onUninstall: (packId: string) => void;
   onScan: () => void;
+  onOpenSettings?: () => void;
   patchDirty: boolean;
 }
-
-const MEWVOICE_URL = 'https://mewvoice.com';
 
 export default function InstalledPacksPanel({
   packs,
@@ -33,10 +33,12 @@ export default function InstalledPacksPanel({
   onImport,
   onUninstall,
   onScan,
+  onOpenSettings,
   patchDirty,
 }: InstalledPacksPanelProps) {
   const [showOpenFallbackModal, setShowOpenFallbackModal] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [mewtatorOpenFailed, setMewtatorOpenFailed] = useState(false);
   const [profileName, setProfileName] = useState('');
   const [playingPackId, setPlayingPackId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -117,18 +119,15 @@ export default function InstalledPacksPanel({
   };
 
   const handleOpenMewVoice = async () => {
-    try {
-      if ('__TAURI_INTERNALS__' in window) {
-        // Use Tauri opener plugin to open external link
-        const { openUrl } = await import('@tauri-apps/plugin-opener');
-        await openUrl(MEWVOICE_URL);
-      } else {
-        window.open(MEWVOICE_URL, '_blank', 'noopener,noreferrer');
-      }
-    } catch (e) {
-      console.error('Failed to open MewVoice:', e);
+    const opened = await openExternalUrl(MEWVOICE_URL);
+    if (!opened) {
       await showManualOpenFallback();
     }
+  };
+
+  const handleOpenMewtator = async () => {
+    const opened = await openExternalUrl(MEWTATOR_URL);
+    setMewtatorOpenFailed(!opened);
   };
 
 
@@ -136,9 +135,31 @@ export default function InstalledPacksPanel({
     return (
       <div className="text-center py-12">
         <p className="text-mew-muted text-lg mb-2">No mod folder configured</p>
-        <p className="text-mew-muted/60 text-sm">
-          Go to Settings to set your Mewtator mod root path.
+        <p className="text-mew-muted/60 text-sm mb-4">
+          Set your Mewtator mods folder in Settings, or download Mewtator first.
         </p>
+        <div className="flex items-center justify-center gap-2">
+          {onOpenSettings && (
+            <button
+              onClick={onOpenSettings}
+              className="px-4 py-2 text-sm bg-mew-accent text-white rounded hover:bg-mew-accent/80 transition-colors"
+            >
+              Open Settings
+            </button>
+          )}
+          <button
+            onClick={handleOpenMewtator}
+            className="px-4 py-2 text-sm bg-mew-surface border border-mew-highlight/50 rounded hover:bg-mew-highlight/30 transition-colors"
+          >
+            Download Mewtator
+          </button>
+        </div>
+        {mewtatorOpenFailed && (
+          <p className="mt-3 text-xs text-amber-200">
+            Couldn't open your browser. Download Mewtator here:{' '}
+            <span className="selectable underline">{MEWTATOR_URL}</span>
+          </p>
+        )}
       </div>
     );
   }
@@ -268,7 +289,7 @@ export default function InstalledPacksPanel({
           <div className="w-full max-w-xl rounded-lg border border-mew-highlight/40 bg-mew-surface p-5">
             <h3 className="text-lg font-semibold mb-2">Open MewVoice manually</h3>
             <p className="text-sm text-mew-muted mb-3">
-              The app could not open your browser automatically. The URL is below.
+              Couldn't open your browser automatically. Copy the link below:
             </p>
             <div className="flex gap-2 mb-2">
               <input

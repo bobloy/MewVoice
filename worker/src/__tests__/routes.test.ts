@@ -336,6 +336,23 @@ describe('worker HTTP routes integration', () => {
     expect(r2.has(`builds/${build1.id}.zip`)).toBe(false);
     expect(r2.get(`library/${build1.id}.zip`)?.customMetadata?.sha256).toBe(build1.sha256);
 
+    // Unpublished download route redirects once pack is published (Issue #132)
+    const oldDlAfterPublish = await app.fetch(
+      new Request(`https://mewvoice.com${build1.downloadUrl}`, { redirect: 'manual' }),
+      env,
+      mockCtx,
+    );
+    expect(oldDlAfterPublish.status).toBe(302);
+    expect(oldDlAfterPublish.headers.get('Location')).toBe(`/api/voicepacks/${build1.id}/download-published`);
+
+    // Unknown build ID still returns 404
+    const missingDl = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/doesnotexist/download'),
+      env,
+      mockCtx,
+    );
+    expect(missingDl.status).toBe(404);
+
     // Build & publish pack 2 for cursor pagination
     const buildRes2 = await app.fetch(
       new Request('https://mewvoice.com/api/voicepacks/build', {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CommunityLibraryFilters, CommunityPackMeta, PackDownloadProgress } from '@/types/library';
 import { getCommunityPreviewUrl, listCommunityPacks, onPackDownloadProgress } from '@/lib/commands';
+import { MEWTATOR_URL, openExternalUrl } from '@/lib/externalLinks';
 
 interface CommunityLibraryPanelProps {
   modRoot: string | null;
@@ -36,6 +37,12 @@ export default function CommunityLibraryPanel({
   const [error, setError] = useState<string | null>(null);
   const [installingPackIds, setInstallingPackIds] = useState<string[]>([]);
   const [playingPackId, setPlayingPackId] = useState<string | null>(null);
+  const [mewtatorOpenFailed, setMewtatorOpenFailed] = useState(false);
+
+  const handleOpenMewtator = async () => {
+    const opened = await openExternalUrl(MEWTATOR_URL);
+    setMewtatorOpenFailed(!opened);
+  };
 
   const hasLoadedRef = useRef(false);
   const fetchIdRef = useRef(0);
@@ -215,7 +222,7 @@ export default function CommunityLibraryPanel({
         <div>
           <h2 className="text-xl font-semibold">Community Library</h2>
           <p className="text-sm text-mew-muted mt-1">
-            Browse public MewVoice packs and install them directly.
+            Browse and install community voice packs.
           </p>
         </div>
       </div>
@@ -225,12 +232,26 @@ export default function CommunityLibraryPanel({
           <p className="text-amber-200">
             Set your Mewtator mod folder in Settings before installing.
           </p>
-          <button
-            onClick={onOpenSettings}
-            className="mt-2 text-xs text-amber-100 underline hover:text-white"
-          >
-            Open Settings
-          </button>
+          <div className="mt-2 flex items-center gap-3">
+            <button
+              onClick={onOpenSettings}
+              className="text-xs text-amber-100 underline hover:text-white"
+            >
+              Open Settings
+            </button>
+            <button
+              onClick={handleOpenMewtator}
+              className="text-xs text-amber-100 underline hover:text-white"
+            >
+              Download Mewtator
+            </button>
+          </div>
+          {mewtatorOpenFailed && (
+            <p className="mt-2 text-xs text-amber-200">
+              Couldn't open your browser. Download Mewtator here:{' '}
+              <span className="selectable underline">{MEWTATOR_URL}</span>
+            </p>
+          )}
         </div>
       )}
 

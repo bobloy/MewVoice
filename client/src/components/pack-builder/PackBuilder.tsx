@@ -10,7 +10,7 @@ import {
 } from '@/types/voicepack';
 import { ActionRecorder } from '@/components/recorder/ActionRecorder';
 import { ResumeSessionModal } from '@/components/pack-builder/ResumeSessionModal';
-import { uploadVoicePack, publishVoicePack } from '@/lib/api';
+import { uploadVoicePack, publishVoicePack, getPublishedDownloadUrl } from '@/lib/api';
 import { convertToGameWav } from '@/lib/audioConverter';
 import { validateAudioClip } from '@/lib/audio';
 import { analyzeVoicePack } from '@/lib/packDoctor';
@@ -234,6 +234,7 @@ export function PackBuilder() {
     setPublishStatus('publishing');
     try {
       await publishVoicePack(buildId);
+      setDownloadUrl(getPublishedDownloadUrl(buildId));
       setPublishStatus('published');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Publish failed';
@@ -284,7 +285,7 @@ export function PackBuilder() {
                     type="text"
                     value={pack.name}
                     onChange={(e) => setPack((p) => ({ ...p, name: e.target.value }))}
-                    placeholder="e.g. Silly Derp Cat"
+                    placeholder="e.g. Grumpy Alley Cat"
                     maxLength={50}
                     className="w-full bg-mew-bg border border-mew-border/50 rounded-lg px-4 py-2 text-mew-text placeholder:text-mew-muted/50 focus:outline-none focus:border-mew-accent"
                   />
@@ -312,7 +313,7 @@ export function PackBuilder() {
                   type="text"
                   value={pack.description}
                   onChange={(e) => setPack((p) => ({ ...p, description: e.target.value }))}
-                  placeholder="A goofy cat voice with lots of derp energy"
+                  placeholder="Short note about this voice pack (optional)"
                   maxLength={200}
                   className="w-full bg-mew-bg border border-mew-border/50 rounded-lg px-4 py-2 text-mew-text placeholder:text-mew-muted/50 focus:outline-none focus:border-mew-accent"
                 />
@@ -403,7 +404,7 @@ export function PackBuilder() {
       <div className="bg-mew-surface rounded-xl p-6 border border-mew-border/30">
         {buildStatus === 'done' && downloadUrl ? (
           <div className="text-center space-y-4">
-            <p className="text-green-400 text-lg font-bold">Voice pack built successfully!</p>
+            <p className="text-green-400 text-lg font-bold">Voice pack ready!</p>
 
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
               <a
