@@ -1,6 +1,38 @@
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
+
+/// Reject folder names that could escape <mod_root>/MewVoice/audio/voices/.
+fn validate_safe_folder_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().any(|c| {
+            matches!(c, '/' | '\\' | ':') || c.is_whitespace() || c.is_control()
+        })
+    {
+        return Err(format!("Invalid pack folder name: {name}"));
+    }
+    Ok(())
+}
+
+/// Validate a relative entry path beneath audio/voices/ to prevent ZIP-slip traversal.
+fn validate_safe_relative_audio_path(relative: &str) -> Result<PathBuf, String> {
+    if relative.is_empty() || relative.contains('\\') {
+        return Err(format!("Unsafe audio path in ZIP: {relative}"));
+    }
+    let mut clean = PathBuf::new();
+    for component in std::path::Path::new(relative).components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            _ => return Err(format!("Unsafe audio path in ZIP: {relative}")),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("Unsafe audio path in ZIP: {relative}"));
+    }
+    Ok(clean)
+}
 
 /// Install a MewVoice ZIP to the Mewtator mod folder.
 ///
@@ -29,11 +61,11 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     let mut pack_tool_version = String::new();
     let mut gon_entry_name: Option<String> = None;
     // (relative_path_within_voices/, file_data)
-    let mut audio_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut audio_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|e| e.to_string())?.to_string();
 
         if entry.is_dir() {
             continue;
@@ -89,7 +121,8 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
 
         // Collect audio/voices/** files
         if name.starts_with("audio/voices/") {
-            let relative = name.strip_prefix("audio/voices/").unwrap().to_string();
+            let relative = name.strip_prefix("audio/voices/").unwrap();
+            let safe_relative = validate_safe_relative_audio_path(relative)?;
 
             // Track the first top-level .gon for folder_name fallback
             if gon_entry_name.is_none() && name.ends_with(".gon") && !relative.contains('/') {
@@ -98,7 +131,7 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
 
             let mut data = Vec::new();
             entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
-            audio_files.push((relative, data));
+            audio_files.push((safe_relative, data));
         }
     }
 
@@ -117,6 +150,7 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     if folder_name.is_empty() {
         return Err("Could not determine pack folder name from ZIP".to_string());
     }
+    validate_safe_folder_name(&folder_name)?;
 
     if pack_name.is_empty() {
         pack_name = folder_name.clone();
@@ -193,6 +227,7 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
 /// Uninstall a voice pack by removing its audio folder and .gon file.
 #[tauri::command]
 pub fn uninstall_pack(mod_root: String, folder_name: String) -> Result<(), String> {
+    validate_safe_folder_name(&folder_name)?;
     let mewvoice_dir = PathBuf::from(&mod_root).join("MewVoice");
     let voices_dir = mewvoice_dir.join("audio").join("voices");
 
@@ -230,4 +265,128 @@ fn chrono_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     format!("{}Z", now.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mewvoice-install-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_zip(path: &PathBuf, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, data) in entries {
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn install_pack_rejects_zip_slip_entry() {
+        let root = temp_dir("zipslip");
+        let zip_path = root.join("bad.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("audio/voices/good.gon", b"voice {}"),
+                ("audio/voices/../../escape.txt", b"boom"),
+            ],
+        );
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("Unsafe audio path"), "unexpected error: {err}");
+        assert!(!root.join("MewVoice").join("escape.txt").exists());
+        assert!(!root.join("escape.txt").exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn uninstall_pack_rejects_traversal_folder_name() {
+        let root = temp_dir("uninstall-traversal");
+        let sibling = root.join("MewVoice").join("audio").join("other");
+        fs::create_dir_all(&sibling).unwrap();
+
+        let err = uninstall_pack(root.to_string_lossy().to_string(), "../other".to_string())
+            .unwrap_err();
+        assert!(err.contains("Invalid pack folder name"), "unexpected error: {err}");
+        assert!(sibling.exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_and_uninstall_pack_round_trip() {
+        let root = temp_dir("roundtrip");
+        let zip_path = root.join("pack.zip");
+        let metadata = serde_json::json!({
+            "name": "Test Cat",
+            "author": "Tester",
+            "gender": "female",
+            "description": "Round-trip pack",
+            "pack_name": "custom_test_cat_12345678",
+            "clip_counts": { "Normal": 1 },
+            "tool_version": "0.4.0"
+        })
+        .to_string();
+
+        write_test_zip(
+            &zip_path,
+            &[
+                ("metadata_custom_test_cat_12345678.json", metadata.as_bytes()),
+                ("audio/voices/custom_test_cat_12345678.gon", b"voice {}"),
+                ("audio/voices/custom_test_cat_12345678/normal1.wav", b"RIFF"),
+            ],
+        );
+
+        let installed_json = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let installed: serde_json::Value = serde_json::from_str(&installed_json).unwrap();
+        assert_eq!(installed["id"], "custom_test_cat_12345678");
+        assert!(root
+            .join("MewVoice/audio/voices/custom_test_cat_12345678/normal1.wav")
+            .exists());
+        assert!(root
+            .join("MewVoice/audio/voices/custom_test_cat_12345678.gon")
+            .exists());
+        assert!(root.join("MewVoice/modinfo.gon").exists());
+
+        uninstall_pack(
+            root.to_string_lossy().to_string(),
+            "custom_test_cat_12345678".to_string(),
+        )
+        .unwrap();
+        assert!(!root
+            .join("MewVoice/audio/voices/custom_test_cat_12345678")
+            .exists());
+        assert!(!root
+            .join("MewVoice/audio/voices/custom_test_cat_12345678.gon")
+            .exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
 }

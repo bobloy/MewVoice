@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: setup node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: lts/*
       - name: install Rust stable
@@ -41,7 +41,7 @@ jobs:
         working-directory: ./desktop
       - name: build and publish release
         id: tauri
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -56,30 +56,39 @@ jobs:
 
       # ── Hash (AV reputation runs in reputation.yml on release publish) ──────
 
-      - name: Locate installer and compute SHA-256 (Windows)
+      - name: Locate installers and compute SHA-256 (Windows)
         if: matrix.label == 'windows'
         id: hash-windows
         shell: pwsh
         run: |
+          $artifacts = @()
           $exe = Get-ChildItem -Recurse "desktop/src-tauri/target/release/bundle/nsis" `
                    -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
                  Select-Object -First 1
-          if (-not $exe) {
-            Write-Warning "NSIS installer not found, falling back to MSI"
-            $exe = Get-ChildItem -Recurse "desktop/src-tauri/target/release/bundle/msi" `
-                     -Filter "*.msi" -ErrorAction SilentlyContinue |
-                   Select-Object -First 1
+          if ($exe) { $artifacts += $exe }
+
+          $msi = Get-ChildItem -Recurse "desktop/src-tauri/target/release/bundle/msi" `
+                   -Filter "*.msi" -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+          if ($msi) { $artifacts += $msi }
+
+          if ($artifacts.Count -eq 0) { Write-Error "No Windows installer artifacts found"; exit 1 }
+
+          $shaDir = Join-Path $env:RUNNER_TEMP "windows-sha256"
+          New-Item -ItemType Directory -Force -Path $shaDir | Out-Null
+
+          foreach ($artifact in $artifacts) {
+            $hash = (Get-FileHash $artifact.FullName -Algorithm SHA256).Hash.ToLower()
+            $shaFile = Join-Path $shaDir "$($artifact.Name).sha256"
+            "$hash  $($artifact.Name)" | Out-File -FilePath $shaFile -Encoding ASCII
           }
-          if (-not $exe) { Write-Error "No installer artifact found"; exit 1 }
 
-          $hash    = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
-          $shaFile = Join-Path $env:RUNNER_TEMP "$($exe.BaseName).sha256"
-          "$hash  $($exe.Name)" | Out-File -FilePath $shaFile -Encoding ASCII
-
-          "sha256=$hash"                  | Out-File -Append $env:GITHUB_OUTPUT
-          "installer_path=$($exe.FullName)" | Out-File -Append $env:GITHUB_OUTPUT
-          "sha_file=$shaFile"             | Out-File -Append $env:GITHUB_OUTPUT
-          "installer_name=$($exe.Name)"  | Out-File -Append $env:GITHUB_OUTPUT
+          $primary = $artifacts[0]
+          $primaryHash = (Get-FileHash $primary.FullName -Algorithm SHA256).Hash.ToLower()
+          "sha256=$primaryHash"              | Out-File -Append $env:GITHUB_OUTPUT
+          "installer_path=$($primary.FullName)" | Out-File -Append $env:GITHUB_OUTPUT
+          "sha_dir=$shaDir"                  | Out-File -Append $env:GITHUB_OUTPUT
+          "installer_name=$($primary.Name)"  | Out-File -Append $env:GITHUB_OUTPUT
 
       - name: Locate installer and compute SHA-256 (Linux)
         if: matrix.label == 'linux'
@@ -108,14 +117,15 @@ jobs:
           echo "sha_file=$sha_file"         >> "$GITHUB_OUTPUT"
           echo "installer_name=$name"       >> "$GITHUB_OUTPUT"
 
-      - name: Upload SHA-256 checksum to release (Windows)
+      - name: Upload SHA-256 checksums to release (Windows)
         if: matrix.label == 'windows'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $version = (Get-Content desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
-          gh release upload "MewVoice-v$version" "${{ steps.hash-windows.outputs.sha_file }}" --clobber
+          $shaFiles = Get-ChildItem "${{ steps.hash-windows.outputs.sha_dir }}" -Filter "*.sha256" | ForEach-Object { $_.FullName }
+          gh release upload "MewVoice-v$version" $shaFiles --clobber
 
       - name: Upload SHA-256 checksum to release (Linux)
         if: matrix.label == 'linux'

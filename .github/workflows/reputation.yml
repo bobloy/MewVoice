@@ -125,17 +125,22 @@ jobs:
           done <<< "${{ steps.hash.outputs.vt_hashes }}"
 
       - name: Write job summary
+        env:
+          SUMMARY_TABLE: ${{ steps.hash.outputs.table }}
         run: |
-          tag="${{ steps.hash.outputs.tag }}"
-          cat >> "$GITHUB_STEP_SUMMARY" << EOF
+          {
+            cat << 'EOF'
           ## Release Checksums
 
           | File | SHA-256 |
           |------|---------|
-          ${{ steps.hash.outputs.table }}
+          EOF
+            printf '%s\n' "$SUMMARY_TABLE"
+            cat << 'EOF'
 
           ## AV Reputation Submissions
 
           - **VirusTotal**: check each hash above at https://www.virustotal.com
           - **Microsoft WDSI** *(manual, Windows only)*: https://www.microsoft.com/en-us/wdsi/filesubmission
           EOF
+          } >> "$GITHUB_STEP_SUMMARY"
