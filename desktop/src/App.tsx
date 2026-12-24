@@ -60,6 +60,7 @@ function App() {
           onImport={app.importZip}
           onUninstall={app.uninstallPack}
           onScan={scanPacks}
+          onOpenSettings={() => setActivePanel('settings')}
           patchDirty={showDirty}
         />
       )}
@@ -85,6 +86,7 @@ function App() {
           patchDirty={showDirty}
           onRegenerate={regeneratePatch}
           onSetFrequency={app.setFrequency}
+          onOpenSettings={() => setActivePanel('settings')}
         />
       )}
       {activePanel === 'settings' && (

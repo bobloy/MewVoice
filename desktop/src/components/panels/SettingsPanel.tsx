@@ -1,4 +1,5 @@
 import * as cmd from '@/lib/commands';
+import { MEWTATOR_URL, openExternalUrl } from '@/lib/externalLinks';
 import { APP_VERSION } from '@/lib/version';
 import { useState } from 'react';
 
@@ -25,6 +26,12 @@ export default function SettingsPanel({
   const [updateReadyToRestart, setUpdateReadyToRestart] = useState(false);
   const [detectedPaths, setDetectedPaths] = useState<string[] | null>(null);
   const [isDetecting, setIsDetecting] = useState(false);
+  const [mewtatorOpenFailed, setMewtatorOpenFailed] = useState(false);
+
+  const handleOpenMewtator = async () => {
+    const opened = await openExternalUrl(MEWTATOR_URL);
+    setMewtatorOpenFailed(!opened);
+  };
 
   const handleAutoDetect = async () => {
     setIsDetecting(true);
@@ -63,7 +70,7 @@ export default function SettingsPanel({
 
       if (update) {
         setPendingUpdate(update);
-        setUpdateStatus(`Update available: v${update.version}. Review details, then choose whether to install.`);
+        setUpdateStatus(`Update available: v${update.version}`);
       } else {
         setUpdateStatus('App is up to date.');
       }
@@ -150,6 +157,18 @@ export default function SettingsPanel({
           The root mods directory for Mewtator (e.g., .../Mewtator/mods/).
           The app writes to a MewVoice subfolder inside this.
         </p>
+        {!modRoot && (
+          <p className="text-xs text-mew-muted/70 mb-3">
+            Don't have Mewtator yet?{' '}
+            <button
+              type="button"
+              onClick={handleOpenMewtator}
+              className="text-mew-accent hover:underline"
+            >
+              Download Mewtator
+            </button>
+          </p>
+        )}
         <div className="flex gap-2 mb-2">
           <input
             type="text"
@@ -175,7 +194,17 @@ export default function SettingsPanel({
         {detectedPaths && (
           <div className="mb-2 text-xs">
             {detectedPaths.length === 0 ? (
-              <p className="text-mew-muted/70">No Mewtator or Mewgenics mods folders detected. Use Browse to select one manually.</p>
+              <p className="text-mew-muted/70">
+                No Mewtator or Mewgenics mods folder found. Browse to pick one manually, or{' '}
+                <button
+                  type="button"
+                  onClick={handleOpenMewtator}
+                  className="text-mew-accent hover:underline"
+                >
+                  Download Mewtator
+                </button>
+                .
+              </p>
             ) : (
               <div className="space-y-1">
                 {detectedPaths.map((p) => (
@@ -193,6 +222,12 @@ export default function SettingsPanel({
               </div>
             )}
           </div>
+        )}
+        {mewtatorOpenFailed && (
+          <p className="mb-2 text-xs text-amber-200">
+            Couldn't open your browser. Download Mewtator here:{' '}
+            <span className="selectable underline">{MEWTATOR_URL}</span>
+          </p>
         )}
         <div className="flex gap-2">
           {modRoot && (
@@ -214,8 +249,8 @@ export default function SettingsPanel({
               Auto-Sync
             </label>
             <p className="text-xs text-mew-muted/60 mt-0.5">
-              Automatically regenerate the voice patch when packs or weights change.
-              Off by default — use the "Regenerate" button manually.
+              Automatically update the voice patch whenever you change packs or weights.
+              When off, click Regenerate in Voice Patch.
             </p>
           </div>
           <button
@@ -235,7 +270,7 @@ export default function SettingsPanel({
       <div className="pt-6 border-t border-mew-highlight/30">
         <h3 className="text-sm font-medium text-mew-muted mb-2">About</h3>
         <p className="text-xs text-mew-muted/60">
-          MewVoice Desktop v{APP_VERSION} — Voice Pack Manager for Mewgenics.
+          MewVoice Desktop v{APP_VERSION}
         </p>
         <p className="text-xs text-mew-muted/60 mt-1 mb-4">
           This app generates a merged catgen.gon.patch inside the MewVoice mod folder.
@@ -299,7 +334,7 @@ export default function SettingsPanel({
         {updateReadyToRestart && (
           <div className="mt-3 p-3 text-xs rounded border border-mew-highlight/40 bg-mew-bg/50">
             <p className="text-mew-text mb-2">
-              Update installed. Restart is required to finish applying it.
+              Update installed. Restart to finish.
             </p>
             <button
               onClick={handleRestartToApplyUpdate}

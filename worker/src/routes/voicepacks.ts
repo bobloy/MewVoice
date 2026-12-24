@@ -151,7 +151,15 @@ voicepackRoutes.get('/:buildId/download', async (c) => {
      WHERE id = ? AND published = 0
        AND created_at > datetime('now', '-7 days')`,
   ).bind(buildId).first<{ r2_key: string }>();
-  if (!row) return c.json({ detail: 'Voice pack not found' }, 404);
+  if (!row) {
+    const publishedRow = await c.env.DB.prepare(
+      'SELECT id FROM packs WHERE id = ? AND published = 1',
+    ).bind(buildId).first<{ id: string }>();
+    if (publishedRow) {
+      return c.redirect(`/api/voicepacks/${buildId}/download-published`, 302);
+    }
+    return c.json({ detail: 'Voice pack not found' }, 404);
+  }
 
   const obj = await c.env.PACKS_BUCKET.get(row.r2_key);
   if (!obj) return c.json({ detail: 'Voice pack not found' }, 404);

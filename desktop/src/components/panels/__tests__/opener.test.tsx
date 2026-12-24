@@ -4,12 +4,22 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import InstalledPacksPanel from '../InstalledPacksPanel';
+import SettingsPanel from '../SettingsPanel';
 
 const mockOpenUrl = vi.fn();
+const mockDetectModPaths = vi.fn();
 
 vi.mock('@tauri-apps/plugin-opener', () => ({
   openUrl: mockOpenUrl,
 }));
+
+vi.mock('@/lib/commands', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/commands')>('@/lib/commands');
+  return {
+    ...actual,
+    detectModPaths: (...args: unknown[]) => mockDetectModPaths(...args),
+  };
+});
 
 function renderPanel() {
   render(
@@ -75,5 +85,69 @@ describe('InstalledPacksPanel opener behavior', () => {
     });
     expect(writeText).toHaveBeenCalledWith('https://mewvoice.com');
     expect(screen.getByText('Link copied to clipboard.')).toBeInTheDocument();
+  });
+});
+
+describe('SettingsPanel Mewtator download link', () => {
+  beforeEach(() => {
+    mockOpenUrl.mockReset();
+    mockDetectModPaths.mockReset();
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it('opens Mewtator on NexusMods with opener plugin in Tauri when auto-detect finds nothing', async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    mockDetectModPaths.mockResolvedValueOnce([]);
+    mockOpenUrl.mockResolvedValueOnce(undefined);
+
+    render(
+      <SettingsPanel
+        modRoot={null}
+        autoSync={false}
+        onSetModRoot={() => {}}
+        onSetAutoSync={() => {}}
+        onScan={() => {}}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: 'Auto-Detect' }));
+    await waitFor(() => {
+      expect(screen.getByText(/No Mewtator or Mewgenics mods folder found/i)).toBeInTheDocument();
+    });
+
+    const buttons = screen.getAllByRole('button', { name: 'Download Mewtator' });
+    await userEvent.click(buttons[buttons.length - 1]);
+
+    expect(mockOpenUrl).toHaveBeenCalledWith('https://www.nexusmods.com/mewgenics/mods/1');
+  });
+
+  it('opens Mewtator with window.open outside Tauri runtime', async () => {
+    mockDetectModPaths.mockResolvedValueOnce([]);
+    const openSpy = vi.spyOn(window, 'open').mockReturnValueOnce(null);
+
+    render(
+      <SettingsPanel
+        modRoot={null}
+        autoSync={false}
+        onSetModRoot={() => {}}
+        onSetAutoSync={() => {}}
+        onScan={() => {}}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole('button', { name: 'Auto-Detect' }));
+    await waitFor(() => {
+      expect(screen.getByText(/No Mewtator or Mewgenics mods folder found/i)).toBeInTheDocument();
+    });
+
+    const buttons = screen.getAllByRole('button', { name: 'Download Mewtator' });
+    await userEvent.click(buttons[buttons.length - 1]);
+
+    expect(mockOpenUrl).not.toHaveBeenCalled();
+    expect(openSpy).toHaveBeenCalledWith(
+      'https://www.nexusmods.com/mewgenics/mods/1',
+      '_blank',
+      'noopener,noreferrer',
+    );
   });
 });

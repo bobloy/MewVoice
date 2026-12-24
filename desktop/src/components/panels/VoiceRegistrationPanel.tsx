@@ -1,7 +1,8 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { InstalledVoicePack } from '@/types/manager';
 import { buildVoicePatch, computeSpawnDistribution } from '@/lib/patchBuilder';
 import { resolveVoiceConfig } from '@/lib/resolver';
+import { MEWTATOR_URL, openExternalUrl } from '@/lib/externalLinks';
 
 interface VoiceRegistrationPanelProps {
   packs: InstalledVoicePack[];
@@ -10,6 +11,7 @@ interface VoiceRegistrationPanelProps {
   patchDirty: boolean;
   onRegenerate: () => void;
   onSetFrequency: (packId: string, freq: number) => void;
+  onOpenSettings?: () => void;
 }
 
 export default function VoiceRegistrationPanel({
@@ -19,19 +21,48 @@ export default function VoiceRegistrationPanel({
   patchDirty,
   onRegenerate,
   onSetFrequency,
+  onOpenSettings,
 }: VoiceRegistrationPanelProps) {
+  const [mewtatorOpenFailed, setMewtatorOpenFailed] = useState(false);
   const resolved = useMemo(() => resolveVoiceConfig(packs, mutedBasePacks), [packs, mutedBasePacks]);
   const enabledPacks = resolved.enabledPacks;
   const patchContent = useMemo(() => buildVoicePatch(packs, mutedBasePacks), [packs, mutedBasePacks]);
   const distribution = useMemo(() => computeSpawnDistribution(packs), [packs]);
 
+  const handleOpenMewtator = async () => {
+    const opened = await openExternalUrl(MEWTATOR_URL);
+    setMewtatorOpenFailed(!opened);
+  };
+
   if (!modRoot) {
     return (
       <div className="text-center py-12">
         <p className="text-mew-muted text-lg mb-2">No mod folder configured</p>
-        <p className="text-mew-muted/60 text-sm">
-          Go to Settings to set your Mewtator mod root path.
+        <p className="text-mew-muted/60 text-sm mb-4">
+          Set your Mewtator mods folder in Settings, or download Mewtator first.
         </p>
+        <div className="flex items-center justify-center gap-2">
+          {onOpenSettings && (
+            <button
+              onClick={onOpenSettings}
+              className="px-4 py-2 text-sm bg-mew-accent text-white rounded hover:bg-mew-accent/80 transition-colors"
+            >
+              Open Settings
+            </button>
+          )}
+          <button
+            onClick={handleOpenMewtator}
+            className="px-4 py-2 text-sm bg-mew-surface border border-mew-highlight/50 rounded hover:bg-mew-highlight/30 transition-colors"
+          >
+            Download Mewtator
+          </button>
+        </div>
+        {mewtatorOpenFailed && (
+          <p className="mt-3 text-xs text-amber-200">
+            Couldn't open your browser. Download Mewtator here:{' '}
+            <span className="selectable underline">{MEWTATOR_URL}</span>
+          </p>
+        )}
       </div>
     );
   }
@@ -61,7 +92,7 @@ export default function VoiceRegistrationPanel({
       {/* Dirty indicator */}
       {patchDirty && (
         <div className="mb-4 px-3 py-2 rounded bg-mew-accent/10 border border-mew-accent/30 text-sm text-mew-accent">
-          Voice patch is out of sync with your current settings. Click "Regenerate" to apply changes.
+          You have unapplied changes. Click Regenerate Voice Patch to save them.
         </div>
       )}
       </div>
