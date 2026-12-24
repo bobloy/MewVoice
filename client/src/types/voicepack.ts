@@ -29,15 +29,15 @@ export const CORE_ACTIONS: VoiceAction[] = ['Normal', 'Hit', 'Angry', 'Happy', '
 export const OPTIONAL_ACTIONS: VoiceAction[] = ['Hiss', 'Purr', 'Sing'];
 
 export const ACTION_DESCRIPTIONS: Record<VoiceAction, string> = {
-  Normal: 'Idle meows — casual everyday vocalizations, the bread and butter of your voice (~0.8s each)',
-  Hit: 'Taking damage — the shortest clips, quick sharp yelps or squeaks (~0.7s each)',
-  Angry: 'Aggressive meows — hissing, growling, or yowling when mad or attacking (~1.1s each)',
-  Happy: 'Cheerful meows — short, bright sounds when content or playful (~1s each)',
-  Death: 'Dying sounds — dramatic, drawn-out pain vocalizations. These run longer (~1.8s each)',
-  Sad: 'Sad meows — whimpering, whining, lonely sounds (~1.2s each)',
-  Hiss: 'Hissing and spitting — defensive warning sounds. Optional, but most packs include them (~1.1s each)',
-  Purr: 'Purring — longer, sustained relaxed sounds. Optional (~1.6s each)',
-  Sing: 'Singing — a very short meow the game repeats at different pitches to emulate a song. Keep it punchy (~0.7s). If empty, your first Normal clip is used instead',
+  Normal: 'Idle meows and everyday sounds (~0.8s each)',
+  Hit: 'Taking damage. Short, sharp yelps or squeaks (~0.7s each)',
+  Angry: 'Growls, yowls, or aggressive meows when attacking (~1.1s each)',
+  Happy: 'Bright, cheerful sounds when happy or playful (~1s each)',
+  Death: 'Dramatic dying sounds. Longer than other clips (~1.8s each)',
+  Sad: 'Whimpers, whines, and sad meows (~1.2s each)',
+  Hiss: 'Defensive hissing and spitting. Optional (~1.1s each)',
+  Purr: 'Sustained purring sounds. Optional (~1.6s each)',
+  Sing: 'A short meow repeated at different pitches for singing (~0.7s). Falls back to your first Normal clip if left empty',
 };
 
 /**

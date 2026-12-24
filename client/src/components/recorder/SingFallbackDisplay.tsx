@@ -23,8 +23,8 @@ export function SingFallbackDisplay({
   return (
     <div className="mb-4 rounded-lg border border-amber-700/30 bg-amber-900/10 p-3">
       <p className="text-xs text-amber-400 font-medium mb-2">
-        No sing clips uploaded — the game will repeat your first Normal clip at
-        varying pitches to emulate singing. Shorter clips work best.
+        No Sing clips yet. The game will repeat your first Normal clip at
+        different pitches instead, so shorter clips work best.
       </p>
       <div className="space-y-1.5">
         {ranked.map(({ clip, originalIndex }) => {

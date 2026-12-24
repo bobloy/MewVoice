@@ -4,8 +4,8 @@
 **MewVoice Release:** v0.4.0  
 **Compatible Game Versions:** Mewgenics 1.0, 1.1, 1.2+ (via Mewtator)
 
-This document defines the canonical format, audio requirements, metadata files,
-patch semantics, and integrity guarantees for MewVoice voice packs.
+This document covers the voice pack folder layout, audio requirements, metadata files,
+patch merging, and download checksums.
 
 ---
 
@@ -89,7 +89,7 @@ Supported voice actions (9 total):
 | `Angry` | Yes | 4 | Hostile / combat |
 | `Happy` | Yes | 4 | Positive reactions |
 | `Death` | Yes | 4 | Death sounds |
-| `Sad` | No | 4 | Falls back to `Normal[0]` if omitted |
+| `Sad` | Yes | 4 | Sad / whimper sounds |
 | `Hiss` | No | 4 | Falls back to `Normal[0]` if omitted |
 | `Purr` | No | 4 | Falls back to `Normal[0]` if omitted |
 | `Sing` | No | 1 | Falls back to `Normal[0]`; shorter clips (<= 1.0s) sound best |
