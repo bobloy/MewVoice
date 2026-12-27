@@ -167,7 +167,7 @@ jobs:
                 upload_url=$(echo "$url_body" | jq -r '.data')
               fi
 
-              if [[ "$upload_url" != https://www.virustotal.com/* ]]; then
+              if ! [[ "$upload_url" =~ ^https://(www|bigfiles)\.virustotal\.com/ ]]; then
                 echo "::error::Unexpected VirusTotal upload URL: $upload_url"
                 exit 1
               fi
