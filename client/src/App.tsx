@@ -1,6 +1,8 @@
-import { lazy, Suspense } from 'react';
-import { NavLink, Navigate, Route, Routes } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useState } from 'react';
+import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
+import { sanitizeSteamAvatarUrl } from '@/lib/url';
+import { SteamSignInButton } from '@/components/ui/SteamSignInButton';
 
 const PackBuilder = lazy(() =>
   import('@/components/pack-builder/PackBuilder').then((m) => ({ default: m.PackBuilder })),
@@ -14,6 +16,44 @@ const InstructionsPage = lazy(() =>
 
 function App() {
   const { user, loading, login, logout } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  // Capture ?auth_error=1 on initial load before `/` redirects to `/create`
+  const [authNotice, setAuthNotice] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('auth_error') === '1'
+      ? 'Steam sign-in failed. Please try again.'
+      : null;
+  });
+
+  // Strip auth_error from the URL if still present (e.g. direct land on /create?auth_error=1)
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (!params.has('auth_error')) return;
+    params.delete('auth_error');
+    const nextSearch = params.toString();
+    navigate(
+      {
+        pathname: location.pathname,
+        search: nextSearch ? `?${nextSearch}` : '',
+        hash: location.hash,
+      },
+      { replace: true },
+    );
+  }, [location.pathname, location.search, location.hash, navigate]);
+
+  const handleLogout = async () => {
+    try {
+      await logout();
+      setAuthNotice(null);
+    } catch {
+      setAuthNotice('Log out failed. Please try again.');
+    }
+  };
+
+  const safeAvatarUrl = sanitizeSteamAvatarUrl(user?.avatarUrl);
+
   const navLinkClass = ({ isActive }: { isActive: boolean }) =>
     `font-medium text-sm transition-colors ${
       isActive ? 'text-mew-accent' : 'text-mew-muted hover:text-mew-text'
@@ -49,10 +89,11 @@ function App() {
                 <div className="w-8 h-8 rounded-full bg-mew-highlight/30 animate-pulse" />
               ) : user ? (
                 <div className="flex items-center gap-2">
-                  {user.avatarUrl ? (
+                  {safeAvatarUrl ? (
                     <img
-                      src={user.avatarUrl}
+                      src={safeAvatarUrl}
                       alt={user.personaName}
+                      referrerPolicy="no-referrer"
                       className="w-8 h-8 rounded-full border border-mew-border/50"
                     />
                   ) : (
@@ -64,20 +105,14 @@ function App() {
                     {user.personaName}
                   </span>
                   <button
-                    onClick={logout}
+                    onClick={handleLogout}
                     className="text-xs text-mew-muted hover:text-mew-text transition-colors"
                   >
                     Log out
                   </button>
                 </div>
               ) : (
-                <button onClick={login} className="hover:opacity-80 transition-opacity">
-                  <img
-                    src="https://community.fastly.steamstatic.com/public/images/signinthroughsteam/sits_01.png"
-                    alt="Sign in through Steam"
-                    height="35"
-                  />
-                </button>
+                <SteamSignInButton onClick={login} />
               )}
             </div>
           </div>
@@ -86,6 +121,22 @@ function App() {
 
       {/* Main content */}
       <main className="px-4 py-8">
+        {authNotice && (
+          <div
+            role="alert"
+            className="max-w-4xl mx-auto mb-6 flex items-center justify-between gap-4 rounded-xl border border-red-800/50 bg-red-950/40 px-4 py-3 text-sm text-red-200"
+          >
+            <span>{authNotice}</span>
+            <button
+              type="button"
+              onClick={() => setAuthNotice(null)}
+              aria-label="Dismiss notice"
+              className="text-red-300 hover:text-white transition-colors px-1"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         <Suspense fallback={<div className="text-center py-16 text-mew-muted">Loading...</div>}>
           <Routes>
             <Route path="/" element={<Navigate to="/create" replace />} />

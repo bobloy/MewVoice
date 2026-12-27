@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, ReactNode } from 'react';
 import { getCurrentUser, logout as apiLogout, getSteamLoginUrl } from '@/lib/api';
+import { clearSession } from '@/lib/sessionCache';
 import { AuthContext } from './auth-context';
 import type { SteamUser } from '@/types/voicepack';
 
@@ -20,6 +21,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     await apiLogout();
+    clearSession();
     setUser(null);
   }, []);
 

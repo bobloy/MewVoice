@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { VoicePackMeta, VOICE_ACTIONS, ACTION_RECOMMENDED_CLIPS, CORE_ACTIONS } from '@/types/voicepack';
 import { getPublishedDownloadUrl, getPreviewUrl } from '@/lib/api';
+import { sanitizeSteamAvatarUrl } from '@/lib/url';
 import { VoteButtons } from '@/components/library/VoteButtons';
 
 interface PackCardProps {
@@ -32,6 +33,7 @@ export function PackCard({
   const totalClips = Object.values(pack.clipCounts).reduce((sum, n) => sum + n, 0);
   const genderIcon = pack.gender === 'female' ? '\u2640' : pack.gender === 'male' ? '\u2642' : '\u26A5';
   const isOwner = !!currentUserId && !!pack.steamId && currentUserId === pack.steamId;
+  const safeAvatarUrl = sanitizeSteamAvatarUrl(pack.steamAvatar);
 
   // Stop audio when another card starts playing
   useEffect(() => {
@@ -40,6 +42,16 @@ export function PackCard({
       audioRef.current = null;
     }
   }, [isPlaying]);
+
+  // Stop audio on unmount
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, []);
 
   const handlePreview = () => {
     if (isPlaying) {
@@ -52,21 +64,24 @@ export function PackCard({
       return;
     }
 
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+
     // Stop any other playing card
     onPlayStateChange?.(pack.id);
 
-    // Cache-bust so we get a different random clip each time
-    const base = getPreviewUrl(pack.id);
-    const url = base + (base.includes('?') ? '&' : '?') + `_t=${Date.now()}`;
-    const audio = new Audio(url);
+    const audio = new Audio(getPreviewUrl(pack.id));
     audioRef.current = audio;
-    audio.play().catch(() => {
-      onPlayStateChange?.(null);
-    });
     audio.onended = () => {
       audioRef.current = null;
       onPlayStateChange?.(null);
     };
+    audio.play().catch(() => {
+      audioRef.current = null;
+      onPlayStateChange?.(null);
+    });
   };
 
   const handleDelete = () => {
@@ -85,8 +100,13 @@ export function PackCard({
         <div className="flex-1 min-w-0">
           <h3 className="text-lg font-bold text-mew-text truncate">{pack.name}</h3>
           <div className="flex items-center gap-2 text-mew-muted text-sm">
-            {pack.steamAvatar && (
-              <img src={pack.steamAvatar} alt="" className="w-5 h-5 rounded-full" />
+            {safeAvatarUrl && (
+              <img
+                src={safeAvatarUrl}
+                alt=""
+                referrerPolicy="no-referrer"
+                className="w-5 h-5 rounded-full"
+              />
             )}
             <span>
               by {pack.steamName || pack.author || 'Anonymous'} {genderIcon}

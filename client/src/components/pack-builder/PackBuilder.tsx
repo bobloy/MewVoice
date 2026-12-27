@@ -7,12 +7,19 @@ import {
   VOICE_ACTIONS,
   CORE_ACTIONS,
   ACTION_RECOMMENDED_CLIPS,
+  AUDIO_REQUIREMENTS,
 } from '@/types/voicepack';
 import { ActionRecorder } from '@/components/recorder/ActionRecorder';
 import { ResumeSessionModal } from '@/components/pack-builder/ResumeSessionModal';
-import { uploadVoicePack, publishVoicePack, getPublishedDownloadUrl } from '@/lib/api';
+import { SteamSignInButton } from '@/components/ui/SteamSignInButton';
+import {
+  uploadVoicePack,
+  publishVoicePack,
+  getDownloadUrl,
+  getPublishedDownloadUrl,
+} from '@/lib/api';
 import { convertToGameWav } from '@/lib/audioConverter';
-import { validateAudioClip } from '@/lib/audio';
+import { validateAudioClip, generateClipId } from '@/lib/audio';
 import { analyzeVoicePack } from '@/lib/packDoctor';
 import { useAuth } from '@/hooks/useAuth';
 import { hasSession, sessionSavedAt, saveSession, loadSession, clearSession } from '@/lib/sessionCache';
@@ -21,6 +28,20 @@ function createEmptyClips(): Record<VoiceAction, AudioClip[]> {
   const clips: Partial<Record<VoiceAction, AudioClip[]>> = {};
   for (const action of VOICE_ACTIONS) clips[action] = [];
   return clips as Record<VoiceAction, AudioClip[]>;
+}
+
+function revokeClipUrl(url: string) {
+  if (url.startsWith('blob:')) {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function revokePackUrls(clipsByAction: Record<VoiceAction, AudioClip[]>) {
+  for (const clips of Object.values(clipsByAction)) {
+    for (const clip of clips) {
+      revokeClipUrl(clip.url);
+    }
+  }
 }
 
 export function PackBuilder() {
@@ -35,6 +56,18 @@ export function PackBuilder() {
   });
 
   const packAuthor = pack.author || user?.personaName || '';
+  const packClipsRef = useRef(pack.clips);
+
+  useEffect(() => {
+    packClipsRef.current = pack.clips;
+  }, [pack.clips]);
+
+  // Revoke all clip object URLs when leaving the builder
+  useEffect(() => {
+    return () => {
+      revokePackUrls(packClipsRef.current);
+    };
+  }, []);
 
   // Session persistence -------------------------------------------------------
   const [resumeModalSavedAt, setResumeModalSavedAt] = useState<Date | null>(() =>
@@ -61,7 +94,10 @@ export function PackBuilder() {
 
   const handleResume = useCallback(async () => {
     const saved = await loadSession();
-    if (saved) setPack(saved);
+    if (saved) {
+      revokePackUrls(packClipsRef.current);
+      setPack(saved);
+    }
     setResumeModalSavedAt(null);
   }, []);
 
@@ -74,6 +110,7 @@ export function PackBuilder() {
   const [buildStatus, setBuildStatus] = useState<'idle' | 'converting' | 'building' | 'done' | 'error'>('idle');
   const [conversionProgress, setConversionProgress] = useState({ done: 0, total: 0 });
   const [buildId, setBuildId] = useState<string | null>(null);
+  const [claimToken, setClaimToken] = useState<string | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [publishStatus, setPublishStatus] = useState<'idle' | 'publishing' | 'published' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState('');
@@ -82,7 +119,7 @@ export function PackBuilder() {
   const doctorReport = useMemo(() => analyzeVoicePack(pack), [pack]);
   const totalClips = Object.values(pack.clips).reduce((sum, arr) => sum + arr.length, 0);
   const missingCore = CORE_ACTIONS.filter((a) => pack.clips[a].length === 0);
-  const canBuild = pack.name.trim() !== '' && missingCore.length === 0;
+  const canBuild = doctorReport.status !== 'blocked';
   const meetsRecommended = VOICE_ACTIONS.every(
     (action) => pack.clips[action].length >= ACTION_RECOMMENDED_CLIPS[action].recommended
   );
@@ -98,6 +135,9 @@ export function PackBuilder() {
   }, []);
 
   const handleRemoveClip = useCallback((action: VoiceAction, clipId: string) => {
+    const removed = packClipsRef.current[action].find((c) => c.id === clipId);
+    if (removed) revokeClipUrl(removed.url);
+
     setPack((prev) => ({
       ...prev,
       clips: {
@@ -108,6 +148,11 @@ export function PackBuilder() {
   }, []);
 
   const handleUpdateClip = useCallback((updatedClip: AudioClip) => {
+    const previous = packClipsRef.current[updatedClip.action].find((c) => c.id === updatedClip.id);
+    if (previous && previous.url !== updatedClip.url) {
+      revokeClipUrl(previous.url);
+    }
+
     setPack((prev) => ({
       ...prev,
       clips: {
@@ -121,6 +166,7 @@ export function PackBuilder() {
 
   const handleMoveClip = useCallback((clipId: string, fromAction: VoiceAction, toAction: VoiceAction) => {
     setPack((prev) => {
+      if (prev.clips[toAction].length >= AUDIO_REQUIREMENTS.maxClipsPerAction) return prev;
       const clipToMove = prev.clips[fromAction].find(c => c.id === clipId);
       if (!clipToMove) return prev;
 
@@ -145,28 +191,36 @@ export function PackBuilder() {
   }, []);
 
   const handleCopyClip = useCallback((clipId: string, fromAction: VoiceAction, toAction: VoiceAction) => {
-    setPack((prev) => {
-      const clipToCopy = prev.clips[fromAction].find(c => c.id === clipId);
-      if (!clipToCopy) return prev;
+    const currentClips = packClipsRef.current;
+    const clipToCopy = currentClips[fromAction].find((c) => c.id === clipId);
+    if (!clipToCopy) return;
 
-      const validation = validateAudioClip(clipToCopy.blob, clipToCopy.duration, toAction);
-      const copiedClip: AudioClip = {
-        ...clipToCopy,
-        id: `${clipToCopy.id}_copy_${Date.now()}`,
-        action: toAction,
-        isValid: validation.valid,
-        validationErrors: validation.errors,
-        validationWarnings: validation.warnings,
-      };
+    const currentTotal = Object.values(currentClips).reduce((sum, arr) => sum + arr.length, 0);
+    if (
+      currentClips[toAction].length >= AUDIO_REQUIREMENTS.maxClipsPerAction ||
+      currentTotal >= AUDIO_REQUIREMENTS.maxTotalClips
+    ) {
+      return;
+    }
 
-      return {
-        ...prev,
-        clips: {
-          ...prev.clips,
-          [toAction]: [...prev.clips[toAction], copiedClip],
-        }
-      };
-    });
+    const validation = validateAudioClip(clipToCopy.blob, clipToCopy.duration, toAction);
+    const copiedClip: AudioClip = {
+      ...clipToCopy,
+      id: generateClipId(),
+      url: URL.createObjectURL(clipToCopy.blob),
+      action: toAction,
+      isValid: validation.valid,
+      validationErrors: validation.errors,
+      validationWarnings: validation.warnings,
+    };
+
+    setPack((prev) => ({
+      ...prev,
+      clips: {
+        ...prev.clips,
+        [toAction]: [...prev.clips[toAction], copiedClip],
+      },
+    }));
   }, []);
 
 
@@ -220,7 +274,8 @@ export function PackBuilder() {
       };
       const result = await uploadVoicePack(wavPack);
       setBuildId(result.id);
-      setDownloadUrl(result.downloadUrl);
+      setClaimToken(result.claimToken ?? null);
+      setDownloadUrl(getDownloadUrl(result.id));
       setBuildStatus('done');
       clearSession();
     } catch (err) {
@@ -233,7 +288,7 @@ export function PackBuilder() {
     if (!buildId) return;
     setPublishStatus('publishing');
     try {
-      await publishVoicePack(buildId);
+      await publishVoicePack(buildId, claimToken ?? undefined);
       setDownloadUrl(getPublishedDownloadUrl(buildId));
       setPublishStatus('published');
     } catch (err) {
@@ -249,6 +304,7 @@ export function PackBuilder() {
 
   const handleReset = () => {
     clearSession();
+    revokePackUrls(packClipsRef.current);
     setPack({
       name: '',
       author: user?.personaName || '',
@@ -258,6 +314,7 @@ export function PackBuilder() {
     });
     setBuildStatus('idle');
     setBuildId(null);
+    setClaimToken(null);
     setDownloadUrl(null);
     setPublishStatus('idle');
     setErrorMsg('');
@@ -348,6 +405,7 @@ export function PackBuilder() {
               key={action}
               action={action}
               clips={pack.clips[action]}
+              totalClips={totalClips}
               normalClips={action === 'Sing' ? pack.clips.Normal : undefined}
               onAddClip={handleAddClip}
               onRemoveClip={(clipId) => handleRemoveClip(action, clipId)}
@@ -427,14 +485,10 @@ export function PackBuilder() {
                   {publishStatus === 'publishing' ? 'Publishing...' : 'Publish to Library'}
                 </button>
               ) : (
-                <button onClick={login} className="inline-flex items-center gap-3 hover:opacity-80 transition-opacity">
-                  <img
-                    src="https://community.fastly.steamstatic.com/public/images/signinthroughsteam/sits_01.png"
-                    alt="Sign in through Steam"
-                    height="35"
-                  />
+                <div className="inline-flex items-center justify-center gap-3">
+                  <SteamSignInButton onClick={login} />
                   <span className="text-mew-muted text-sm">to publish</span>
-                </button>
+                </div>
               )}
             </div>
 
@@ -468,7 +522,9 @@ export function PackBuilder() {
                   ? `Need a pack name and clips for: ${missingCore.join(', ')}`
                   : !pack.name.trim()
                     ? 'Enter a pack name to build'
-                    : `Still need clips for: ${missingCore.join(', ')}`}
+                    : missingCore.length > 0
+                      ? `Still need clips for: ${missingCore.join(', ')}`
+                      : 'Fix validation issues in Pack Doctor before building'}
               </p>
             )}
             {canBuild && !meetsRecommended && (

@@ -92,21 +92,34 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement>(null);
 
   useEffect(() => {
-    decodeAudio(clip.blob).then(b => {
-      setBuffer(b);
-      const adaptiveDb = estimateAdaptiveThresholdDb(b.getChannelData(0), b.sampleRate);
-      setManualThresholdDb(adaptiveDb);
-      const range = getSilenceRange(b, adaptiveDb);
-      const s = Math.max(0, range.start - 0.05);
-      const e = Math.min(b.duration, range.end + 0.05);
+    let cancelled = false;
+    decodeAudio(clip.blob)
+      .then((b) => {
+        if (cancelled) return;
+        setBuffer(b);
+        setError(null);
+        const adaptiveDb = estimateAdaptiveThresholdDb(b.getChannelData(0), b.sampleRate);
+        setManualThresholdDb(adaptiveDb);
+        const range = getSilenceRange(b, adaptiveDb);
+        const s = Math.max(0, range.start - 0.05);
+        const e = Math.min(b.duration, range.end + 0.05);
 
-      setStartTime(s);
-      setEndTime(e);
-    });
+        setStartTime(s);
+        setEndTime(e);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : 'Failed to decode audio clip.');
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [clip.blob]);
 
   const handleAutoTrim = () => {
@@ -155,6 +168,7 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
     }
 
     setIsPreviewing(true);
+    setError(null);
     try {
       // 1. Trim to get raw range
       const { blob: trimmedBlob } = await trimAudio(buffer, startTime, endTime);
@@ -168,8 +182,7 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
       setPreviewUrl(url);
       setIsPlaying(true);
     } catch (e) {
-      console.error(e);
-      alert('Failed to process audio preview');
+      setError(e instanceof Error ? e.message : 'Failed to process audio preview.');
     } finally {
       setIsPreviewing(false);
     }
@@ -191,6 +204,7 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
     }
 
     setIsSaving(true);
+    setError(null);
     try {
       const { blob: trimmedBlob, duration } = await trimAudio(buffer, startTime, endTime);
       const { wavBlob } = await convertToGameWav(trimmedBlob, volumeDb);
@@ -207,8 +221,7 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
       });
       onClose();
     } catch (e) {
-      console.error(e);
-      alert('Failed to save audio');
+      setError(e instanceof Error ? e.message : 'Failed to save audio.');
     } finally {
       setIsSaving(false);
     }
@@ -233,6 +246,10 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
                 onStartChange={setStartTime}
                 onEndChange={setEndTime}
               />
+            ) : error ? (
+              <div role="alert" className="h-32 flex items-center justify-center text-red-400 text-sm text-center px-4">
+                {error}
+              </div>
             ) : (
               <div className="h-32 flex items-center justify-center text-mew-muted">
                 <span className="animate-pulse">Loading waveform...</span>
@@ -317,6 +334,12 @@ export function TrimModal({ clip, onSave, onClose }: TrimModalProps) {
               onEnded={() => setIsPlaying(false)}
               className="hidden"
             />
+          )}
+
+          {error && buffer && (
+            <p role="alert" className="text-red-400 text-sm mb-4 text-center">
+              {error}
+            </p>
           )}
 
           <div className="flex gap-3">

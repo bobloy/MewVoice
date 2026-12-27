@@ -19,6 +19,8 @@ import { Popover } from '@/components/ui/Popover';
 interface ActionRecorderProps {
   action: VoiceAction;
   clips: AudioClip[];
+  /** Total clips across all actions in the pack */
+  totalClips?: number;
   /** Normal clips passed to the Sing section for fallback display */
   normalClips?: AudioClip[];
   onAddClip: (clip: AudioClip) => void;
@@ -28,7 +30,7 @@ interface ActionRecorderProps {
   onCopyClip: (clipId: string, toAction: VoiceAction, fromAction?: VoiceAction) => void;
 }
 
-export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemoveClip, onUpdateClip, onMoveClip, onCopyClip }: ActionRecorderProps) {
+export function ActionRecorder({ action, clips, totalClips, normalClips, onAddClip, onRemoveClip, onUpdateClip, onMoveClip, onCopyClip }: ActionRecorderProps) {
   const {
     isRecording,
     stream,
@@ -43,6 +45,7 @@ export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemove
     error,
   } = useAudioRecorder();
   const [isUploading, setIsUploading] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
   const [trimmingClip, setTrimmingClip] = useState<AudioClip | null>(null);
   const info = ACTION_RECOMMENDED_CLIPS[action];
   const isCore = CORE_ACTIONS.includes(action);
@@ -59,17 +62,35 @@ export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemove
   const handleRecordClick = async () => {
     if (isRecording) {
       stopRecording();
-    } else {
-      const s = await prepare();
-      if (s) {
-        startRecording(s);
-      }
+      return;
+    }
+
+    if (clips.length >= AUDIO_REQUIREMENTS.maxClipsPerAction) {
+      setInlineError(`Maximum of ${AUDIO_REQUIREMENTS.maxClipsPerAction} clips per action reached.`);
+      return;
+    }
+    if (totalClips !== undefined && totalClips >= AUDIO_REQUIREMENTS.maxTotalClips) {
+      setInlineError(`Maximum of ${AUDIO_REQUIREMENTS.maxTotalClips} clips per pack reached.`);
+      return;
+    }
+
+    setInlineError(null);
+    const s = await prepare();
+    if (s) {
+      startRecording(s);
     }
   };
 
   // Auto-keep: when a recording finishes, save it immediately
   useEffect(() => {
     if (!audioBlob || isRecording) return;
+
+    const atActionCap = clips.length >= AUDIO_REQUIREMENTS.maxClipsPerAction;
+    const atTotalCap = totalClips !== undefined && totalClips >= AUDIO_REQUIREMENTS.maxTotalClips;
+    if (atActionCap || atTotalCap || audioBlob.size > AUDIO_REQUIREMENTS.maxClipBytes) {
+      clearRecording();
+      return;
+    }
 
     const clipUrl = URL.createObjectURL(audioBlob);
     const validation = validateAudioClip(audioBlob, duration, action);
@@ -88,7 +109,7 @@ export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemove
 
     onAddClip(clip);
     clearRecording();
-  }, [audioBlob, isRecording, duration, action, onAddClip, clearRecording]);
+  }, [audioBlob, isRecording, duration, action, clips.length, totalClips, onAddClip, clearRecording]);
 
   const handleSaveTrim = (updatedClip: AudioClip) => {
     onUpdateClip(updatedClip);
@@ -100,12 +121,36 @@ export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemove
       const files = e.target.files;
       if (!files) return;
       setIsUploading(true);
+      setInlineError(null);
+
+      let remainingAction = AUDIO_REQUIREMENTS.maxClipsPerAction - clips.length;
+      let remainingTotal =
+        totalClips !== undefined ? AUDIO_REQUIREMENTS.maxTotalClips - totalClips : Infinity;
+      const rejections: string[] = [];
 
       for (const file of Array.from(files)) {
+        if (remainingAction <= 0) {
+          rejections.push(
+            `Maximum of ${AUDIO_REQUIREMENTS.maxClipsPerAction} clips per action reached.`,
+          );
+          break;
+        }
+        if (remainingTotal <= 0) {
+          rejections.push(
+            `Maximum of ${AUDIO_REQUIREMENTS.maxTotalClips} clips per pack reached.`,
+          );
+          break;
+        }
+        if (file.size > AUDIO_REQUIREMENTS.maxClipBytes) {
+          const sizeMB = (file.size / (1024 * 1024)).toFixed(1);
+          rejections.push(`${file.name} is ${sizeMB}MB (max 5MB).`);
+          continue;
+        }
+
         const blob = file as Blob;
-        const url = URL.createObjectURL(blob);
         const dur = await getAudioDuration(blob).catch(() => 0);
         const validation = validateAudioClip(blob, dur, action);
+        const url = URL.createObjectURL(blob);
 
         const clip: AudioClip = {
           id: generateClipId(),
@@ -119,13 +164,26 @@ export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemove
           validationWarnings: validation.warnings,
         };
         onAddClip(clip);
+        remainingAction -= 1;
+        remainingTotal -= 1;
+      }
+
+      if (rejections.length > 0) {
+        setInlineError(rejections.join(' '));
       }
 
       setIsUploading(false);
       e.target.value = '';
     },
-    [action, onAddClip]
+    [action, clips.length, totalClips, onAddClip]
   );
+
+  const handlePitchPreview = useCallback((blob: Blob) => {
+    setInlineError(null);
+    playWithRandomPitch(blob).catch((err) => {
+      setInlineError(err instanceof Error ? err.message : 'Failed to play audio preview.');
+    });
+  }, []);
 
   const recordingLimit = AUDIO_REQUIREMENTS.recordingLimitSec;
 
@@ -161,7 +219,7 @@ export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemove
                 ✂️
               </button>
               <button
-                onClick={() => playWithRandomPitch(clip.blob)}
+                onClick={() => handlePitchPreview(clip.blob)}
                 className="text-mew-muted hover:text-mew-accent text-sm px-1.5 py-0.5 rounded hover:bg-mew-highlight/30 transition-colors"
                 title="Preview with random pitch (simulates in-game sound)"
               >
@@ -291,10 +349,15 @@ export function ActionRecorder({ action, clips, normalClips, onAddClip, onRemove
         )}
       </div>
 
-      {error && <p className="text-red-400 text-sm mt-2">{error}</p>}
+      {(error || inlineError) && (
+        <p role="alert" className="text-red-400 text-sm mt-2">
+          {error || inlineError}
+        </p>
+      )}
 
       {trimmingClip && (
         <TrimModal
+          key={trimmingClip.id}
           clip={trimmingClip}
           onSave={handleSaveTrim}
           onClose={() => setTrimmingClip(null)}

@@ -6,6 +6,8 @@
  * we randomize playbackRate between ~0.7 and ~1.4 (approx ±5 semitones).
  */
 
+import { AUDIO_REQUIREMENTS } from '@/types/voicepack';
+
 let audioContext: AudioContext | null = null;
 
 function getAudioContext(): AudioContext {
@@ -27,6 +29,10 @@ export async function playWithRandomPitch(
   blob: Blob,
   options: { maxSemitones?: number } = {},
 ): Promise<void> {
+  if (blob.size > AUDIO_REQUIREMENTS.maxDecodeBytes) {
+    throw new Error('Audio file is too large to preview (max 10 MB).');
+  }
+
   const ctx = getAudioContext();
   if (ctx.state === 'suspended') await ctx.resume();
 

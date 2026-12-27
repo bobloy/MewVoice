@@ -80,11 +80,12 @@ function meanSquareToLufs(ms: number): number {
  */
 export function measureIntegratedLufs(samples: Float32Array, sampleRate = 44100): number {
   if (samples.length === 0) return -Infinity;
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return -Infinity;
 
   const [stage1, stage2] = kWeightingCoeffs(sampleRate);
   const weighted = applyBiquad(applyBiquad(samples, stage1), stage2);
 
-  const blockSize = Math.round(sampleRate * 0.4);
+  const blockSize = Math.max(1, Math.round(sampleRate * 0.4));
   if (weighted.length < blockSize) {
     let sumSq = 0;
     for (let i = 0; i < weighted.length; i++) {
@@ -93,7 +94,7 @@ export function measureIntegratedLufs(samples: Float32Array, sampleRate = 44100)
     return meanSquareToLufs(sumSq / weighted.length);
   }
 
-  const hopSize = Math.round(sampleRate * 0.1);
+  const hopSize = Math.max(1, Math.round(sampleRate * 0.1));
   const blockMeanSquares: number[] = [];
   for (let start = 0; start + blockSize <= weighted.length; start += hopSize) {
     let sumSq = 0;
@@ -161,6 +162,9 @@ export function normalizeToLufs(
  * Encode Float32 mono samples as a 16-bit PCM WAV ArrayBuffer with TPDF dithering.
  */
 export function encodeWavBuffer(samples: Float32Array, sampleRate = 44100): ArrayBuffer {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+    throw new RangeError('sampleRate must be a positive finite number');
+  }
   const numChannels = 1;
   const bitsPerSample = 16;
   const bytesPerSample = bitsPerSample / 8;

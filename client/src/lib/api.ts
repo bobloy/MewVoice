@@ -19,13 +19,22 @@ export function getSteamLoginUrl(): string {
 
 /** Log out (clear session cookie) */
 export async function logout(): Promise<void> {
-  await fetch(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'include' });
+  const response = await fetch(`${API_BASE}/auth/logout`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'X-Requested-With': 'fetch' },
+  });
+  if (!response.ok) {
+    throw new Error('Logout failed');
+  }
 }
 
 // ── Voicepacks ──────────────────────────────────────────────────────────────
 
 /** Upload a complete voice pack to the server for conversion + packaging */
-export async function uploadVoicePack(pack: VoicePack): Promise<{ id: string; downloadUrl: string }> {
+export async function uploadVoicePack(
+  pack: VoicePack,
+): Promise<{ id: string; downloadUrl: string; claimToken?: string }> {
   const formData = new FormData();
 
   formData.append('name', pack.name);
@@ -45,6 +54,8 @@ export async function uploadVoicePack(pack: VoicePack): Promise<{ id: string; do
 
   const response = await fetch(`${API_BASE}/voicepacks/build`, {
     method: 'POST',
+    credentials: 'include',
+    headers: { 'X-Requested-With': 'fetch' },
     body: formData,
   });
 
@@ -57,14 +68,21 @@ export async function uploadVoicePack(pack: VoicePack): Promise<{ id: string; do
 }
 
 /** Publish a built voice pack to the community library */
-export async function publishVoicePack(id: string): Promise<VoicePackMeta> {
-  const response = await fetch(`${API_BASE}/voicepacks/${id}/publish`, {
+export async function publishVoicePack(id: string, claimToken?: string): Promise<VoicePackMeta> {
+  const response = await fetch(`${API_BASE}/voicepacks/${encodeURIComponent(id)}/publish`, {
     method: 'POST',
     credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+      ...(claimToken ? { 'X-Build-Token': claimToken } : {}),
+    },
+    body: '{}',
   });
   if (!response.ok) {
     if (response.status === 401) throw new Error('Login required');
-    throw new Error('Publish failed');
+    const err = await response.json().catch(() => ({ detail: 'Publish failed' }));
+    throw new Error(err.detail || 'Publish failed');
   }
   return response.json();
 }
@@ -100,9 +118,12 @@ export async function voteVoicePack(
   packId: string,
   vote: 1 | -1 | 0,
 ): Promise<{ score: number; userVote: 1 | -1 | 0 }> {
-  const response = await fetch(`${API_BASE}/voicepacks/${packId}/vote`, {
+  const response = await fetch(`${API_BASE}/voicepacks/${encodeURIComponent(packId)}/vote`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'fetch',
+    },
     credentials: 'include',
     body: JSON.stringify({ vote }),
   });
@@ -115,8 +136,9 @@ export async function voteVoicePack(
 
 /** Delete a published voice pack (owner only) */
 export async function deleteVoicePack(packId: string): Promise<void> {
-  const response = await fetch(`${API_BASE}/voicepacks/${packId}`, {
+  const response = await fetch(`${API_BASE}/voicepacks/${encodeURIComponent(packId)}`, {
     method: 'DELETE',
+    headers: { 'X-Requested-With': 'fetch' },
     credentials: 'include',
   });
   if (!response.ok) {
@@ -127,16 +149,18 @@ export async function deleteVoicePack(packId: string): Promise<void> {
 
 /** Download a built (unpublished) voice pack zip */
 export function getDownloadUrl(id: string): string {
-  return `${API_BASE}/voicepacks/${id}/download`;
+  return `${API_BASE}/voicepacks/${encodeURIComponent(id)}/download`;
 }
 
 /** Download a published voice pack zip */
 export function getPublishedDownloadUrl(id: string): string {
-  return `${API_BASE}/voicepacks/${id}/download-published`;
+  return `${API_BASE}/voicepacks/${encodeURIComponent(id)}/download-published`;
 }
 
 /** Get a preview audio URL for a published voice pack (random clip, optionally filtered by action) */
 export function getPreviewUrl(id: string, action?: string): string {
-  const base = `${API_BASE}/voicepacks/${id}/preview`;
-  return action ? `${base}?action=${action}` : base;
+  const base = `${API_BASE}/voicepacks/${encodeURIComponent(id)}/preview`;
+  if (!action) return base;
+  const params = new URLSearchParams({ action });
+  return `${base}?${params.toString()}`;
 }

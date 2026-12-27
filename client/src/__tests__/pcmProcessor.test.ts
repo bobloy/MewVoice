@@ -60,4 +60,23 @@ describe('pcmProcessor', () => {
     expect(str(36, 4)).toBe('data');
     expect(view.getUint32(40, true)).toBe(4410 * 2);
   });
+
+  it('handles tiny and invalid sample rates without looping or crashing', () => {
+    const samples = new Float32Array([0.1, -0.2, 0.3, -0.4, 0.2, -0.1]);
+
+    // Previously sampleRate < 5 made Math.round(sampleRate * 0.1) === 0 (infinite loop)
+    for (const tinyRate of [1, 2, 4]) {
+      const lufs = measureIntegratedLufs(samples, tinyRate);
+      expect(typeof lufs).toBe('number');
+    }
+
+    expect(measureIntegratedLufs(samples, 0)).toBe(-Infinity);
+    expect(measureIntegratedLufs(samples, -44100)).toBe(-Infinity);
+    expect(measureIntegratedLufs(samples, Number.NaN)).toBe(-Infinity);
+    expect(measureIntegratedLufs(samples, Number.POSITIVE_INFINITY)).toBe(-Infinity);
+
+    expect(() => encodeWavBuffer(samples, 0)).toThrow(RangeError);
+    expect(() => encodeWavBuffer(samples, -1)).toThrow(RangeError);
+    expect(() => encodeWavBuffer(samples, Number.NaN)).toThrow(RangeError);
+  });
 });

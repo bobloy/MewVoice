@@ -77,6 +77,11 @@ export const AUDIO_REQUIREMENTS = {
   maxDurationSec: 8,
   recordingLimitSec: 10,
   maxFileSizeMB: 1,
+  maxClipBytes: 5 * 1024 * 1024,
+  maxDecodeBytes: 10 * 1024 * 1024,
+  maxDecodeDurationSec: 60,
+  maxClipsPerAction: 20,
+  maxTotalClips: 100,
 } as const;
 
 /** A single recorded/uploaded audio clip */

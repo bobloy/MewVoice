@@ -72,35 +72,34 @@ export function validateAudioClip(
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  if (!isFinite(duration) || duration <= 0) {
-    // Duration unknown — skip duration checks, server will validate
-    return { valid: true, errors: [], warnings: [] };
+  const sizeMB = blob.size / (1024 * 1024);
+  if (blob.size > AUDIO_REQUIREMENTS.maxClipBytes) {
+    errors.push(`File too large (${sizeMB.toFixed(1)}MB, max 5MB)`);
+  }
+
+  if (!Number.isFinite(duration) || duration <= 0) {
+    errors.push('Could not read audio duration (unsupported or corrupted file)');
+    return { valid: false, errors, warnings };
   }
 
   // Warning threshold is either based on game stats for the specific action,
   // or the global fallback.
-  const warningThreshold = action 
-    ? ACTION_RECOMMENDED_CLIPS[action].durationMax 
+  const warningThreshold = action
+    ? ACTION_RECOMMENDED_CLIPS[action].durationMax
     : AUDIO_REQUIREMENTS.warningDurationSec;
 
   if (duration > AUDIO_REQUIREMENTS.maxDurationSec) {
     errors.push(
-      `Clip is ${duration.toFixed(1)}s — max is ${AUDIO_REQUIREMENTS.maxDurationSec}s`
+      `Clip is ${duration.toFixed(1)}s (max is ${AUDIO_REQUIREMENTS.maxDurationSec}s)`
     );
   } else if (duration > warningThreshold) {
     warnings.push(
-      `Clip is ${duration.toFixed(1)}s — game max for ${action || 'this type'} is ${warningThreshold.toFixed(1)}s`
+      `Clip is ${duration.toFixed(1)}s (game max for ${action || 'this type'} is ${warningThreshold.toFixed(1)}s)`
     );
   }
 
   if (duration < 0.1) {
     errors.push('Clip is too short (< 0.1s)');
-  }
-
-  const sizeMB = blob.size / (1024 * 1024);
-  if (sizeMB > AUDIO_REQUIREMENTS.maxFileSizeMB * 5) {
-    // Allow larger source files since server will convert
-    errors.push(`File too large (${sizeMB.toFixed(1)}MB)`);
   }
 
   return { valid: errors.length === 0, errors, warnings };
@@ -115,6 +114,10 @@ export function generateClipId(): string {
  * Resamples to 44100Hz and mixes down to mono.
  */
 export async function decodeAudio(blob: Blob): Promise<AudioBuffer> {
+  if (blob.size > AUDIO_REQUIREMENTS.maxDecodeBytes) {
+    throw new Error('Audio file is too large to decode (max 10 MB).');
+  }
+
   const arrayBuffer = await blob.arrayBuffer();
   const audioCtx = new AudioContext({ sampleRate: 44100 });
   let decoded: AudioBuffer;
@@ -122,6 +125,15 @@ export async function decodeAudio(blob: Blob): Promise<AudioBuffer> {
     decoded = await audioCtx.decodeAudioData(arrayBuffer);
   } finally {
     await audioCtx.close();
+  }
+
+  if (!Number.isFinite(decoded.duration) || decoded.duration <= 0) {
+    throw new Error('Could not determine audio duration.');
+  }
+  if (decoded.duration > AUDIO_REQUIREMENTS.maxDecodeDurationSec) {
+    throw new Error(
+      `Audio duration exceeds maximum supported length (${AUDIO_REQUIREMENTS.maxDecodeDurationSec}s).`
+    );
   }
 
   if (decoded.numberOfChannels === 1 && decoded.sampleRate === 44100) {

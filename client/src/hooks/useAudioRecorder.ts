@@ -29,12 +29,46 @@ export function useAudioRecorder(): UseAudioRecorderReturn {
   const [error, setError] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const startTimeRef = useRef<number>(0);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isMountedRef = useRef(true);
 
   const stopRecording = useCallback(() => {
     setIsRecording(false);
+  }, []);
+
+  // Unmount cleanup: stop active recorder, release mic stream tracks, clear timer, revoke audio URL
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        recorder.onstop = null;
+        recorder.ondataavailable = null;
+        try {
+          recorder.stop();
+        } catch {
+          // Recorder may already be inactive
+        }
+      }
+      mediaRecorderRef.current = null;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+      }
+    };
   }, []);
 
   // Live timer tick while recording, and auto-stop at max duration
@@ -47,14 +81,15 @@ export function useAudioRecorder(): UseAudioRecorderReturn {
           setIsRecording(false);
         }
       }, 50);
-    } else {
+    } else if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    return () => {
       if (timerRef.current) {
         clearInterval(timerRef.current);
         timerRef.current = null;
       }
-    }
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
     };
   }, [isRecording]);
 
@@ -77,14 +112,26 @@ export function useAudioRecorder(): UseAudioRecorderReturn {
           noiseSuppression: true,
         },
       });
+      if (!isMountedRef.current) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        return null;
+      }
+      if (streamRef.current && streamRef.current !== mediaStream) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      streamRef.current = mediaStream;
       setStream(mediaStream);
       return mediaStream;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to access microphone.';
-      setError(msg);
+      if (isMountedRef.current) {
+        const msg = err instanceof Error ? err.message : 'Failed to access microphone.';
+        setError(msg);
+      }
       return null;
     } finally {
-      setIsPreparing(false);
+      if (isMountedRef.current) {
+        setIsPreparing(false);
+      }
     }
   }, []);
 
@@ -92,9 +139,9 @@ export function useAudioRecorder(): UseAudioRecorderReturn {
     try {
       setError(null);
       setElapsed(0);
-      
-      let mediaStream = existingStream || stream;
-      
+
+      let mediaStream = existingStream || streamRef.current;
+
       if (!mediaStream) {
         mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -104,7 +151,16 @@ export function useAudioRecorder(): UseAudioRecorderReturn {
             noiseSuppression: true,
           },
         });
+        if (!isMountedRef.current) {
+          mediaStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
       }
+
+      if (streamRef.current && streamRef.current !== mediaStream) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      streamRef.current = mediaStream;
 
       const recorder = new MediaRecorder(mediaStream, {
         mimeType: MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -121,16 +177,26 @@ export function useAudioRecorder(): UseAudioRecorderReturn {
       };
 
       recorder.onstop = () => {
+        // Stop all tracks to release the microphone
+        mediaStream?.getTracks().forEach((t) => t.stop());
+        if (streamRef.current === mediaStream) {
+          streamRef.current = null;
+        }
+        mediaRecorderRef.current = null;
+
+        if (!isMountedRef.current) return;
+
         const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
+        if (audioUrlRef.current) {
+          URL.revokeObjectURL(audioUrlRef.current);
+        }
         const url = URL.createObjectURL(blob);
+        audioUrlRef.current = url;
+
         setAudioBlob(blob);
         setAudioUrl(url);
         setDuration(Math.min((Date.now() - startTimeRef.current) / 1000, MAX_DURATION));
-        
-        // Stop all tracks to release the microphone
-        mediaStream?.getTracks().forEach((t) => t.stop());
         setStream(null);
-        mediaRecorderRef.current = null;
       };
 
       recorder.start();
@@ -139,21 +205,26 @@ export function useAudioRecorder(): UseAudioRecorderReturn {
       setStream(mediaStream);
       setIsRecording(true);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to access microphone. Please allow microphone access.'
-      );
+      if (isMountedRef.current) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to access microphone. Please allow microphone access.'
+        );
+      }
     }
-  }, [stream]);
+  }, []);
 
   const clearRecording = useCallback(() => {
-    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
     setAudioBlob(null);
     setAudioUrl(null);
     setDuration(0);
     setElapsed(0);
-  }, [audioUrl]);
+  }, []);
 
   return {
     isRecording,

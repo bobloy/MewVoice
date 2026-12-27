@@ -8,6 +8,7 @@
  */
 
 import { normalizeToLufs, encodeWavBuffer } from '@/lib/pcmProcessor';
+import { AUDIO_REQUIREMENTS } from '@/types/voicepack';
 
 const TARGET_SAMPLE_RATE = 44100;
 const TARGET_CHANNELS = 1;
@@ -16,6 +17,7 @@ const DEFAULT_MAX_PEAK_DBFS = -1.0;
 const MAX_SAFE_PEAK_DBFS = -0.5;
 const MIN_DURATION = 0.05;
 const MAX_DURATION = 8;
+const WORKER_ENCODE_TIMEOUT_MS = 30_000;
 
 export interface ConversionResult {
   wavBlob: Blob;
@@ -26,12 +28,21 @@ export interface ConversionResult {
 interface PendingEncode {
   resolve: (buf: ArrayBuffer) => void;
   reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 let encoderWorker: Worker | null = null;
 let workerFailed = false;
 let nextRequestId = 1;
 const pending = new Map<number, PendingEncode>();
+
+function failAllPending(error: Error) {
+  for (const [, entry] of pending) {
+    clearTimeout(entry.timer);
+    entry.reject(error);
+  }
+  pending.clear();
+}
 
 function getEncoderWorker(): Worker | null {
   if (workerFailed || typeof Worker === 'undefined') return null;
@@ -41,9 +52,11 @@ function getEncoderWorker(): Worker | null {
         type: 'module',
       });
       encoderWorker.onmessage = (event: MessageEvent<{ id: number; wavBuffer?: ArrayBuffer; error?: string }>) => {
+        if (!event.data || typeof event.data.id !== 'number') return;
         const { id, wavBuffer, error } = event.data;
         const entry = pending.get(id);
         if (!entry) return;
+        clearTimeout(entry.timer);
         pending.delete(id);
         if (error || !wavBuffer) {
           entry.reject(new Error(error || 'Worker encoding failed'));
@@ -55,10 +68,7 @@ function getEncoderWorker(): Worker | null {
         workerFailed = true;
         encoderWorker?.terminate();
         encoderWorker = null;
-        for (const [, entry] of pending) {
-          entry.reject(new Error('Audio encoder worker crashed'));
-        }
-        pending.clear();
+        failAllPending(new Error('Audio encoder worker crashed'));
       };
     } catch {
       workerFailed = true;
@@ -83,12 +93,23 @@ async function processInWorkerOrMain(
   const copy = new Float32Array(samples);
   const id = nextRequestId++;
   return new Promise<ArrayBuffer>((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.has(id)) return;
+      workerFailed = true;
+      encoderWorker?.terminate();
+      encoderWorker = null;
+      failAllPending(new Error('Audio encoder worker timed out'));
+    }, WORKER_ENCODE_TIMEOUT_MS);
+
+    pending.set(id, { resolve, reject, timer });
     worker.postMessage(
       { id, samples: copy, sampleRate, targetLufs, maxPeakDbfs },
       [copy.buffer],
     );
-  }).catch(() => {
+  }).catch((err) => {
+    if (err instanceof Error && err.message.includes('timed out')) {
+      throw err;
+    }
     // Graceful fallback if the worker errors out mid-flight
     const normalized = normalizeToLufs(samples, targetLufs, maxPeakDbfs, sampleRate);
     return encodeWavBuffer(normalized, sampleRate);
@@ -101,6 +122,10 @@ async function processInWorkerOrMain(
  * and 16-bit PCM WAV encoding (offloaded to a Web Worker when available).
  */
 export async function convertToGameWav(blob: Blob, volumeAdjustmentDb: number = 0): Promise<ConversionResult> {
+  if (blob.size > AUDIO_REQUIREMENTS.maxDecodeBytes) {
+    throw new Error('Audio file is too large to convert (max 10 MB).');
+  }
+
   const arrayBuffer = await blob.arrayBuffer();
 
   const audioCtx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
@@ -113,8 +138,10 @@ export async function convertToGameWav(blob: Blob, volumeAdjustmentDb: number = 
 
   const originalDuration = decoded.duration;
 
-  if (originalDuration < MIN_DURATION) {
-    throw new Error(`Audio too short (${originalDuration.toFixed(2)}s). Minimum is ${MIN_DURATION}s.`);
+  if (!Number.isFinite(originalDuration) || originalDuration < MIN_DURATION) {
+    throw new Error(
+      `Audio too short (${Number.isFinite(originalDuration) ? originalDuration.toFixed(2) : '0.00'}s). Minimum is ${MIN_DURATION}s.`,
+    );
   }
   if (originalDuration > MAX_DURATION) {
     throw new Error(`Audio too long (${originalDuration.toFixed(2)}s). Maximum is ${MAX_DURATION}s.`);
