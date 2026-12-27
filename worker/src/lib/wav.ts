@@ -11,6 +11,9 @@ export interface WavInfo {
   dataSize: number;
 }
 
+const MAX_WAV_BYTES = 1024 * 1024; // 1 MiB (10s mono 16-bit 44100Hz is ~882 KB)
+const MAX_TRAILING_BYTES = 65536; // 64 KiB max trailing metadata beyond data chunk
+
 /**
  * Parse and validate a WAV file header.
  * Returns info on success, throws on invalid format.
@@ -18,6 +21,9 @@ export interface WavInfo {
 export function validateWav(data: ArrayBuffer): WavInfo {
   if (data.byteLength < 44) {
     throw new Error('File too small to be a valid WAV');
+  }
+  if (data.byteLength > MAX_WAV_BYTES) {
+    throw new Error('WAV file too large (max 1 MB)');
   }
 
   const view = new DataView(data);
@@ -37,6 +43,11 @@ export function validateWav(data: ArrayBuffer): WavInfo {
   const fmt = String.fromCharCode(view.getUint8(12), view.getUint8(13), view.getUint8(14), view.getUint8(15));
   if (fmt !== 'fmt ') {
     throw new Error('Invalid WAV (missing fmt chunk)');
+  }
+
+  const fmtSize = view.getUint32(16, true);
+  if (fmtSize < 16 || 20 + fmtSize > data.byteLength) {
+    throw new Error('Invalid WAV (invalid fmt chunk size)');
   }
 
   const audioFormat = view.getUint16(20, true);
@@ -74,24 +85,57 @@ export function validateWav(data: ArrayBuffer): WavInfo {
     throw new Error(`Expected 16-bit audio, got ${bitsPerSample}-bit`);
   }
 
-  // Find data chunk (may not be at offset 36 if there are extra chunks)
-  let dataOffset = 36;
+  const byteRate = view.getUint32(28, true);
+  if (byteRate !== 88200) {
+    throw new Error(`Expected 88200 byte rate, got ${byteRate}`);
+  }
+
+  const blockAlign = view.getUint16(32, true);
+  if (blockAlign !== 2) {
+    throw new Error(`Expected block align of 2, got ${blockAlign}`);
+  }
+
+  // Walk RIFF chunks starting immediately after the fmt chunk (padded to even offset)
+  let chunkOffset = 20 + fmtSize + (fmtSize & 1);
+  let dataOffset = -1;
   let dataSize = 0;
-  while (dataOffset < data.byteLength - 8) {
+
+  while (chunkOffset + 8 <= data.byteLength) {
     const chunkId = String.fromCharCode(
-      view.getUint8(dataOffset), view.getUint8(dataOffset + 1),
-      view.getUint8(dataOffset + 2), view.getUint8(dataOffset + 3),
+      view.getUint8(chunkOffset), view.getUint8(chunkOffset + 1),
+      view.getUint8(chunkOffset + 2), view.getUint8(chunkOffset + 3),
     );
-    const chunkSize = view.getUint32(dataOffset + 4, true);
+    const chunkSize = view.getUint32(chunkOffset + 4, true);
+    const chunkEnd = chunkOffset + 8 + chunkSize;
+
     if (chunkId === 'data') {
+      if (chunkEnd > data.byteLength) {
+        throw new Error('Invalid WAV (data chunk extends past end of file)');
+      }
+      dataOffset = chunkOffset;
       dataSize = chunkSize;
       break;
     }
-    dataOffset += 8 + chunkSize;
+
+    if (chunkEnd > data.byteLength) {
+      throw new Error('Invalid WAV (truncated chunk)');
+    }
+
+    // RIFF chunks with odd sizes are followed by a 1-byte pad
+    chunkOffset = chunkEnd + (chunkSize & 1);
   }
 
-  if (dataSize === 0) {
+  if (dataOffset === -1 || dataSize === 0) {
     throw new Error('Invalid WAV (missing data chunk)');
+  }
+
+  const dataEnd = dataOffset + 8 + dataSize;
+  if (dataEnd > data.byteLength) {
+    throw new Error('Invalid WAV (data chunk extends past end of file)');
+  }
+
+  if (data.byteLength - dataEnd > MAX_TRAILING_BYTES) {
+    throw new Error('Invalid WAV (excessive trailing data after audio payload)');
   }
 
   const bytesPerSample = bitsPerSample / 8;

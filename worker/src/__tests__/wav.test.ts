@@ -5,12 +5,17 @@ interface WavOptions {
   riff?: string;
   wave?: string;
   fmt?: string;
+  fmtSize?: number;
   audioFormat?: number;
   channels?: number;
   sampleRate?: number;
+  byteRate?: number;
+  blockAlign?: number;
   bitsPerSample?: number;
   dataSize?: number;
+  declaredDataSize?: number;
   extraChunk?: { id: string; size: number };
+  trailingBytes?: number;
   omitData?: boolean;
 }
 
@@ -19,18 +24,24 @@ function makeWav(opts: WavOptions = {}): ArrayBuffer {
     riff = 'RIFF',
     wave = 'WAVE',
     fmt = 'fmt ',
+    fmtSize = 16,
     audioFormat = 1,
     channels = 1,
     sampleRate = 44100,
     bitsPerSample = 16,
+    byteRate = sampleRate * channels * (bitsPerSample / 8),
+    blockAlign = channels * (bitsPerSample / 8),
     dataSize = 8820, // 0.1s mono 16-bit 44100 Hz
+    declaredDataSize = dataSize,
     extraChunk,
+    trailingBytes = 0,
     omitData = false,
   } = opts;
 
-  const extraLen = extraChunk ? 8 + extraChunk.size : 0;
+  const fmtPaddedLen = fmtSize + (fmtSize & 1);
+  const extraLen = extraChunk ? 8 + extraChunk.size + (extraChunk.size & 1) : 0;
   const dataLen = omitData ? 0 : 8 + dataSize;
-  const buf = new ArrayBuffer(36 + extraLen + dataLen);
+  const buf = new ArrayBuffer(20 + fmtPaddedLen + extraLen + dataLen + trailingBytes);
   const view = new DataView(buf);
   const writeStr = (off: number, s: string) => {
     for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
@@ -40,23 +51,25 @@ function makeWav(opts: WavOptions = {}): ArrayBuffer {
   view.setUint32(4, buf.byteLength - 8, true);
   writeStr(8, wave);
   writeStr(12, fmt);
-  view.setUint32(16, 16, true);
-  view.setUint16(20, audioFormat, true);
-  view.setUint16(22, channels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * channels * (bitsPerSample / 8), true);
-  view.setUint16(32, channels * (bitsPerSample / 8), true);
-  view.setUint16(34, bitsPerSample, true);
+  view.setUint32(16, fmtSize, true);
+  if (fmtSize >= 16) {
+    view.setUint16(20, audioFormat, true);
+    view.setUint16(22, channels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitsPerSample, true);
+  }
 
-  let off = 36;
+  let off = 20 + fmtPaddedLen;
   if (extraChunk) {
     writeStr(off, extraChunk.id);
     view.setUint32(off + 4, extraChunk.size, true);
-    off += 8 + extraChunk.size;
+    off += 8 + extraChunk.size + (extraChunk.size & 1);
   }
   if (!omitData) {
     writeStr(off, 'data');
-    view.setUint32(off + 4, dataSize, true);
+    view.setUint32(off + 4, declaredDataSize, true);
   }
   return buf;
 }
@@ -99,5 +112,38 @@ describe('validateWav', () => {
   it('rejects clips shorter than 0.05s or longer than 10s', () => {
     expect(() => validateWav(makeWav({ dataSize: 1000 }))).toThrow(/too short/i);
     expect(() => validateWav(makeWav({ dataSize: 44100 * 2 * 11 }))).toThrow(/too long/i);
+  });
+
+  it('supports extended fmt chunk (>16 bytes) and odd-sized RIFF chunks', () => {
+    const infoExt = validateWav(makeWav({ fmtSize: 18 }));
+    expect(infoExt.dataSize).toBe(8820);
+
+    const infoOdd = validateWav(makeWav({ extraChunk: { id: 'LIST', size: 5 } }));
+    expect(infoOdd.dataSize).toBe(8820);
+  });
+
+  it('rejects invalid fmtSize, wrong byteRate/blockAlign, and truncated data chunks', () => {
+    const badFmt = makeWav();
+    new DataView(badFmt).setUint32(16, 12, true);
+    expect(() => validateWav(badFmt)).toThrow(/fmt chunk size/i);
+
+    const hugeFmt = makeWav();
+    new DataView(hugeFmt).setUint32(16, 999999, true);
+    expect(() => validateWav(hugeFmt)).toThrow(/fmt chunk size/i);
+
+    expect(() => validateWav(makeWav({ byteRate: 44100 }))).toThrow(/byte rate/i);
+    expect(() => validateWav(makeWav({ blockAlign: 4 }))).toThrow(/block align/i);
+    expect(() => validateWav(makeWav({ dataSize: 8820, declaredDataSize: 20000 }))).toThrow(/past end of file/i);
+  });
+
+  it('rejects bloated trailing payload and files exceeding 1 MB', () => {
+    // Small trailing metadata (<= 64 KiB) is tolerated
+    expect(validateWav(makeWav({ trailingBytes: 128 })).dataSize).toBe(8820);
+
+    // Excessive trailing data (> 64 KiB) is rejected
+    expect(() => validateWav(makeWav({ trailingBytes: 65537 }))).toThrow(/trailing data/i);
+
+    // Total file > 1 MiB is rejected
+    expect(() => validateWav(new ArrayBuffer(1024 * 1024 + 1))).toThrow(/too large/i);
   });
 });

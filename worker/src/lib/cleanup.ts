@@ -1,30 +1,47 @@
 import type { Env } from '../types';
 
+const MAX_CLEANUP_BATCHES = 50;
+
 /**
  * Delete unpublished builds older than the 7-day download window, from both
- * R2 and D1, so abandoned builds do not accumulate storage cost.
+ * R2 and D1, and purge expired OpenID replay nonces.
  */
 export async function cleanupExpiredBuilds(
   env: Pick<Env, 'DB' | 'PACKS_BUCKET'>,
   batchLimit = 100,
 ): Promise<{ deleted: number }> {
-  const result = await env.DB.prepare(
-    `SELECT id, r2_key FROM packs
-     WHERE published = 0 AND created_at <= datetime('now', '-7 days')
-     LIMIT ?`,
-  )
-    .bind(batchLimit)
-    .all<{ id: string; r2_key: string }>();
+  let totalDeleted = 0;
 
-  const rows = result.results || [];
-  if (rows.length === 0) return { deleted: 0 };
+  for (let batch = 0; batch < MAX_CLEANUP_BATCHES; batch++) {
+    const result = await env.DB.prepare(
+      `SELECT id, r2_key FROM packs
+       WHERE published = 0 AND created_at <= datetime('now', '-7 days')
+       LIMIT ?`,
+    )
+      .bind(batchLimit)
+      .all<{ id: string; r2_key: string }>();
 
-  await env.PACKS_BUCKET.delete(rows.map((r) => r.r2_key));
+    const rows = result.results || [];
+    if (rows.length === 0) break;
 
-  const placeholders = rows.map(() => '?').join(', ');
-  await env.DB.prepare(`DELETE FROM packs WHERE id IN (${placeholders})`)
-    .bind(...rows.map((r) => r.id))
-    .run();
+    await env.PACKS_BUCKET.delete(rows.map((r) => r.r2_key));
 
-  return { deleted: rows.length };
+    const placeholders = rows.map(() => '?').join(', ');
+    const deleteResult = await env.DB.prepare(
+      `DELETE FROM packs WHERE id IN (${placeholders}) AND published = 0`,
+    )
+      .bind(...rows.map((r) => r.id))
+      .run();
+
+    totalDeleted += deleteResult?.meta?.changes ?? rows.length;
+
+    if (rows.length < batchLimit) break;
+  }
+
+  // Always purge expired OpenID response nonces
+  await env.DB.prepare(
+    `DELETE FROM openid_nonces WHERE expires_at <= datetime('now')`,
+  ).run();
+
+  return { deleted: totalDeleted };
 }

@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { app } from '../index';
-import { createJwtToken, COOKIE_NAME } from '../lib/jwt';
+import { createJwtToken, COOKIE_NAME, HOST_COOKIE_NAME } from '../lib/jwt';
 import { resetRateLimits } from '../lib/rateLimit';
+import { STEAM_OPENID_URL } from '../lib/steam';
+import { MAX_UPLOAD_BYTES } from '../routes/voicepacks';
 import type { Env, PackRow } from '../types';
 
 const TEST_SECRET = 'test-jwt-secret-key-for-routes-integration-12345';
@@ -42,10 +44,31 @@ async function sha256Hex(buf: ArrayBuffer): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function createMockEnv() {
+function isWithinSevenDays(iso: string): boolean {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return false;
+  return ts > Date.now() - 7 * 24 * 60 * 60 * 1000;
+}
+
+interface MockStatement {
+  sql: string;
+  bound: unknown[];
+  bind: (...args: unknown[]) => MockStatement;
+  all: () => Promise<{ results: unknown[] }>;
+  first: () => Promise<unknown>;
+  run: () => Promise<{ success: boolean; meta?: { changes: number }; results?: unknown[] }>;
+}
+
+function createMockEnv(overrides: Partial<Env> = {}) {
   const packs = new Map<string, PackRow>();
   const votes = new Map<string, number>(); // `${packId}:${steamId}` -> vote
+  const openidNonces = new Map<string, string>();
   const r2 = new Map<string, StoredObject>();
+  const sqlQueries: Array<{ sql: string; bound: unknown[] }> = [];
+  const r2Deletes: string[] = [];
+  let failNextPackInsert = false;
+  let forcePublishZeroChanges = false;
+  let batchCallCount = 0;
 
   const toReadableStream = (bytes: Uint8Array) =>
     new ReadableStream<Uint8Array>({
@@ -55,10 +78,11 @@ function createMockEnv() {
       },
     });
 
-  const makeStatement = (rawSql: string, bound: unknown[] = []) => {
+  const makeStatement = (rawSql: string, bound: unknown[] = []): MockStatement => {
     const sql = rawSql.replace(/\s+/g, ' ').trim();
 
     const executeAll = () => {
+      sqlQueries.push({ sql, bound: [...bound] });
       if (sql.startsWith('SELECT p.*, v.vote as user_vote FROM packs p')) {
         const steamId = String(bound[0] ?? '');
         const hasOffset = sql.includes('OFFSET ?');
@@ -66,8 +90,23 @@ function createMockEnv() {
         const offset = hasOffset ? Number(bound[bound.length - 1]) : 0;
 
         let rows = [...packs.values()].filter((p) => p.published === 1);
-        const minScore = Number(bound[1] ?? 0);
+
+        // Find minScore binding (after optional LIKE patterns and gender)
+        let idx = 1;
+        if (sql.includes('LIKE ?')) {
+          idx += 4;
+        }
+        if (sql.includes('p.gender = ?')) {
+          const g = String(bound[idx++]);
+          rows = rows.filter((p) => p.gender === g);
+        }
+        const minScore = Number(bound[idx++] ?? 0);
         rows = rows.filter((p) => p.score >= minScore);
+
+        if (sql.includes('p.steam_id = ?')) {
+          const author = String(bound[idx++]);
+          rows = rows.filter((p) => p.steam_id === author);
+        }
 
         rows.sort((a, b) =>
           b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id),
@@ -75,8 +114,8 @@ function createMockEnv() {
 
         // Keyset cursor support for newest sort in tests
         if (sql.includes('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))')) {
-          const cursorCreated = String(bound[2]);
-          const cursorId = String(bound[4]);
+          const cursorCreated = String(bound[idx]);
+          const cursorId = String(bound[idx + 2]);
           rows = rows.filter(
             (p) =>
               p.created_at < cursorCreated ||
@@ -90,13 +129,29 @@ function createMockEnv() {
         }));
         return { results: sliced };
       }
+
+      if (sql === 'SELECT score FROM packs WHERE id = ?') {
+        const row = packs.get(String(bound[0]));
+        return { results: row ? [{ score: row.score }] : [] };
+      }
+
       return { results: [] };
     };
 
     const executeFirst = () => {
+      sqlQueries.push({ sql, bound: [...bound] });
+      if (sql.startsWith('SELECT r2_key, steam_id, claim_token_hash FROM packs WHERE id = ? AND published = 0')) {
+        const row = packs.get(String(bound[0]));
+        if (!row || row.published !== 0 || !isWithinSevenDays(row.created_at)) return null;
+        return {
+          r2_key: row.r2_key,
+          steam_id: row.steam_id,
+          claim_token_hash: row.claim_token_hash ?? null,
+        };
+      }
       if (sql.startsWith('SELECT r2_key FROM packs WHERE id = ? AND published = 0')) {
         const row = packs.get(String(bound[0]));
-        if (!row || row.published !== 0) return null;
+        if (!row || row.published !== 0 || !isWithinSevenDays(row.created_at)) return null;
         return { r2_key: row.r2_key };
       }
       if (sql.startsWith('SELECT r2_key FROM packs WHERE id = ? AND published = 1')) {
@@ -121,7 +176,10 @@ function createMockEnv() {
         return { ...row, user_vote: votes.get(`${row.id}:${steamId}`) ?? null };
       }
       if (sql.startsWith('SELECT COUNT(*) as total FROM packs p')) {
-        const minScore = Number(bound[0] ?? 0);
+        let idx = 0;
+        if (sql.includes('LIKE ?')) idx += 4;
+        if (sql.includes('p.gender = ?')) idx += 1;
+        const minScore = Number(bound[idx] ?? 0);
         const total = [...packs.values()].filter((p) => p.published === 1 && p.score >= minScore).length;
         return { total };
       }
@@ -137,8 +195,13 @@ function createMockEnv() {
     };
 
     const executeRun = () => {
+      sqlQueries.push({ sql, bound: [...bound] });
       if (sql.startsWith('INSERT INTO packs')) {
-        const [id, name, author, gender, description, clipCounts, createdAt, r2Key] = bound;
+        if (failNextPackInsert) {
+          failNextPackInsert = false;
+          throw new Error('D1 insert failure');
+        }
+        const [id, name, author, gender, description, clipCounts, createdAt, steamId, r2Key, claimTokenHash] = bound;
         packs.set(String(id), {
           id: String(id),
           name: String(name),
@@ -149,63 +212,119 @@ function createMockEnv() {
           created_at: String(createdAt),
           downloads: 0,
           score: 0,
-          steam_id: null,
+          steam_id: steamId === null || steamId === undefined ? null : String(steamId),
           steam_name: null,
           steam_avatar: null,
           r2_key: String(r2Key),
           published: 0,
+          claim_token_hash: claimTokenHash === null || claimTokenHash === undefined ? null : String(claimTokenHash),
         });
-      } else if (sql.startsWith('UPDATE packs SET published = 1')) {
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.startsWith('INSERT INTO openid_nonces')) {
+        const [nonce, expiresAt] = bound;
+        const key = String(nonce);
+        if (openidNonces.has(key)) {
+          throw new Error('UNIQUE constraint failed: openid_nonces.nonce');
+        }
+        openidNonces.set(key, String(expiresAt));
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.startsWith('UPDATE packs SET published = 1')) {
         const [r2Key, steamId, steamName, steamAvatar, id] = bound;
         const row = packs.get(String(id));
-        if (row) {
-          row.published = 1;
-          row.score = 1;
-          row.r2_key = String(r2Key);
-          row.steam_id = String(steamId);
-          row.steam_name = String(steamName);
-          row.steam_avatar = String(steamAvatar);
+        if (forcePublishZeroChanges || !row || row.published !== 0) {
+          return { success: true, meta: { changes: 0 } };
         }
-      } else if (sql.startsWith('UPDATE packs SET downloads = downloads + 1')) {
+        row.published = 1;
+        row.score = 1;
+        row.r2_key = String(r2Key);
+        row.steam_id = String(steamId);
+        row.steam_name = String(steamName);
+        row.steam_avatar = String(steamAvatar);
+        row.claim_token_hash = null;
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.startsWith('UPDATE packs SET downloads = downloads + 1')) {
         const row = packs.get(String(bound[0]));
         if (row) row.downloads += 1;
-      } else if (sql.startsWith('UPDATE packs SET score = ?')) {
+        return { success: true, meta: { changes: row ? 1 : 0 } };
+      }
+      if (sql.startsWith('UPDATE packs SET score = (SELECT COALESCE(SUM(vote), 0)')) {
+        const packId = String(bound[0]);
+        let score = 0;
+        for (const [k, v] of votes) {
+          if (k.startsWith(`${packId}:`)) score += v;
+        }
+        const row = packs.get(packId);
+        if (row) row.score = score;
+        return { success: true, meta: { changes: row ? 1 : 0 } };
+      }
+      if (sql.startsWith('UPDATE packs SET score = ?')) {
         const row = packs.get(String(bound[1]));
         if (row) row.score = Number(bound[0]);
-      } else if (sql.startsWith('DELETE FROM packs WHERE id = ?')) {
+        return { success: true, meta: { changes: row ? 1 : 0 } };
+      }
+      if (sql.startsWith('DELETE FROM packs WHERE id = ?')) {
         const id = String(bound[0]);
-        packs.delete(id);
+        const existed = packs.delete(id);
         for (const k of [...votes.keys()]) {
           if (k.startsWith(`${id}:`)) votes.delete(k);
         }
-      } else if (sql.startsWith('INSERT OR REPLACE INTO votes')) {
+        return { success: true, meta: { changes: existed ? 1 : 0 } };
+      }
+      if (sql.startsWith('INSERT OR REPLACE INTO votes')) {
         if (bound.length === 2) {
           votes.set(`${bound[0]}:${bound[1]}`, 1);
         } else {
           votes.set(`${bound[0]}:${bound[1]}`, Number(bound[2]));
         }
-      } else if (sql.startsWith('DELETE FROM votes')) {
-        votes.delete(`${bound[0]}:${bound[1]}`);
+        return { success: true, meta: { changes: 1 } };
       }
-      return { success: true };
+      if (sql.startsWith('DELETE FROM votes')) {
+        votes.delete(`${bound[0]}:${bound[1]}`);
+        return { success: true, meta: { changes: 1 } };
+      }
+      return { success: true, meta: { changes: 0 } };
     };
 
-    return {
+    const stmt: MockStatement = {
+      sql,
+      bound,
       bind: (...args: unknown[]) => makeStatement(rawSql, args),
       all: async () => executeAll(),
       first: async () => executeFirst(),
       run: async () => executeRun(),
     };
+    return stmt;
   };
 
   const env: Env = {
-    DB: { prepare: (sql: string) => makeStatement(sql) } as unknown as D1Database,
+    DB: {
+      prepare: (sql: string) => makeStatement(sql),
+      batch: async (stmts: MockStatement[]) => {
+        batchCallCount += 1;
+        const results = [];
+        for (const stmt of stmts) {
+          if (stmt.sql.startsWith('SELECT')) {
+            const res = await stmt.all();
+            results.push({ success: true, results: res.results });
+          } else {
+            const res = await stmt.run();
+            results.push({ success: res.success, results: [], meta: res.meta });
+          }
+        }
+        return results;
+      },
+    } as unknown as D1Database,
     PACKS_BUCKET: {
-      put: async (key: string, value: ArrayBuffer | ReadableStream<Uint8Array>, opts?: R2PutOptions) => {
+      put: async (key: string, value: ArrayBuffer | Uint8Array | ReadableStream<Uint8Array>, opts?: R2PutOptions) => {
         const bytes =
           value instanceof ReadableStream
             ? new Uint8Array(await new Response(value).arrayBuffer())
-            : new Uint8Array(value.slice(0));
+            : value instanceof Uint8Array
+              ? value.slice()
+              : new Uint8Array(value.slice(0));
         r2.set(key, {
           bytes,
           httpMetadata: opts?.httpMetadata as R2HTTPMetadata | undefined,
@@ -216,6 +335,7 @@ function createMockEnv() {
         const item = r2.get(key);
         if (!item) return null;
         return {
+          size: item.bytes.byteLength,
           body: toReadableStream(item.bytes),
           arrayBuffer: async () => item.bytes.slice().buffer,
           httpMetadata: item.httpMetadata,
@@ -223,41 +343,86 @@ function createMockEnv() {
         };
       },
       delete: async (keys: string | string[]) => {
-        for (const k of Array.isArray(keys) ? keys : [keys]) r2.delete(k);
+        for (const k of Array.isArray(keys) ? keys : [keys]) {
+          r2Deletes.push(k);
+          r2.delete(k);
+        }
       },
     } as unknown as R2Bucket,
     JWT_SECRET: TEST_SECRET,
-    STEAM_API_KEY: 'fake',
+    STEAM_API_KEY: '',
     SITE_ORIGIN: 'https://mewvoice.com',
+    ...overrides,
   };
 
-  return { env, packs, votes, r2 };
+  return {
+    env,
+    packs,
+    votes,
+    openidNonces,
+    r2,
+    sqlQueries,
+    r2Deletes,
+    setFailNextPackInsert: (v: boolean) => { failNextPackInsert = v; },
+    setForcePublishZeroChanges: (v: boolean) => { forcePublishZeroChanges = v; },
+    getBatchCallCount: () => batchCallCount,
+  };
 }
 
-const mockCtx = {
-  waitUntil: () => {},
-  passThroughOnException: () => {},
-} as unknown as ExecutionContext;
+function createMockCtx() {
+  const pending: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil: (p: Promise<unknown>) => {
+      pending.push(p);
+    },
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  return {
+    ctx,
+    flush: async () => {
+      await Promise.all(pending.splice(0, pending.length));
+    },
+  };
+}
 
-function buildForm(name: string): FormData {
+function buildForm(name: string, opts: { gender?: string; clipCount?: number } = {}): FormData {
   const fd = new FormData();
   fd.append('name', name);
   fd.append('author', 'Tester');
-  fd.append('gender', 'male');
+  fd.append('gender', opts.gender ?? 'male');
   fd.append('description', 'Integration test pack');
-  fd.append('clips', makeValidWavBlob(0.1), 'normal1.wav');
-  fd.append('clip_actions', 'Normal');
+  const count = opts.clipCount ?? 1;
+  for (let i = 0; i < count; i++) {
+    fd.append('clips', makeValidWavBlob(0.1), `normal${i + 1}.wav`);
+    fd.append('clip_actions', 'Normal');
+  }
   return fd;
 }
 
 describe('worker HTTP routes integration', () => {
   const originalCaches = (globalThis as unknown as { caches?: unknown }).caches;
+  const cacheStore = new Map<string, Response>();
+  const cachePutKeys: string[] = [];
+  const cacheDeleteKeys: string[] = [];
 
   beforeAll(() => {
     (globalThis as unknown as { caches: unknown }).caches = {
       default: {
-        match: async () => undefined,
-        put: async () => {},
+        match: async (req: Request | string) => {
+          const key = typeof req === 'string' ? req : req.url;
+          const hit = cacheStore.get(key);
+          return hit ? hit.clone() : undefined;
+        },
+        put: async (req: Request | string, res: Response) => {
+          const key = typeof req === 'string' ? req : req.url;
+          cachePutKeys.push(key);
+          cacheStore.set(key, res.clone());
+        },
+        delete: async (req: Request | string) => {
+          const key = typeof req === 'string' ? req : req.url;
+          cacheDeleteKeys.push(key);
+          return cacheStore.delete(key);
+        },
       },
     };
   });
@@ -268,19 +433,155 @@ describe('worker HTTP routes integration', () => {
 
   beforeEach(() => {
     resetRateLimits();
+    cacheStore.clear();
+    cachePutKeys.length = 0;
+    cacheDeleteKeys.length = 0;
   });
 
-  it('serves /api/health with security headers', async () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('serves /api/health with hardened security headers including CSP and HSTS on HTTPS', async () => {
     const { env } = createMockEnv();
-    const res = await app.fetch(new Request('https://mewvoice.com/api/health'), env, mockCtx);
+    const { ctx } = createMockCtx();
+    const res = await app.fetch(new Request('https://mewvoice.com/api/health'), env, ctx);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'ok', version: '1.0.0' });
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(res.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+    expect(res.headers.get('Strict-Transport-Security')).toBe('max-age=31536000; includeSubDomains');
+
+    // Local HTTP dev omits HSTS
+    const { env: devEnv } = createMockEnv({ SITE_ORIGIN: 'http://localhost:5173' });
+    const devRes = await app.fetch(new Request('http://localhost:8787/api/health'), devEnv, ctx);
+    expect(devRes.headers.get('Strict-Transport-Security')).toBeNull();
   });
 
-  it('handles full build -> download -> publish -> list cursor -> vote -> download-published -> delete lifecycle', async () => {
-    const { env, packs, r2 } = createMockEnv();
+  it('gates localhost CORS origin on non-HTTPS SITE_ORIGIN and exposes required headers', async () => {
+    const { env: prodEnv } = createMockEnv({ SITE_ORIGIN: 'https://mewvoice.com' });
+    const { ctx } = createMockCtx();
+
+    const blockedCors = await app.fetch(
+      new Request('https://mewvoice.com/api/health', {
+        headers: { Origin: 'http://localhost:5173' },
+      }),
+      prodEnv,
+      ctx,
+    );
+    expect(blockedCors.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    const allowedProd = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://mewvoice.com',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type, X-Requested-With, X-Build-Token',
+        },
+      }),
+      prodEnv,
+      ctx,
+    );
+    expect(allowedProd.headers.get('Access-Control-Allow-Origin')).toBe('https://mewvoice.com');
+    const allowHeaders = allowedProd.headers.get('Access-Control-Allow-Headers') || '';
+    expect(allowHeaders).toContain('X-Requested-With');
+    expect(allowHeaders).toContain('X-Build-Token');
+
+    const { env: devEnv } = createMockEnv({ SITE_ORIGIN: 'http://localhost:5173' });
+    const allowedLocal = await app.fetch(
+      new Request('http://localhost:8787/api/health', {
+        headers: { Origin: 'http://localhost:3000' },
+      }),
+      devEnv,
+      ctx,
+    );
+    expect(allowedLocal.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:3000');
+  });
+
+  it('enforces CSRF protections (Origin, Sec-Fetch-Site, X-Requested-With) on mutating routes', async () => {
+    const { env } = createMockEnv();
+    const { ctx } = createMockCtx();
+    const token = await createJwtToken(
+      { steam_id: '76561198000000001', persona_name: 'Owner', avatar_url: '' },
+      TEST_SECRET,
+    );
+
+    // Foreign Origin rejected on mutating route
+    const badOrigin = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example', 'CF-Connecting-IP': '10.0.1.1' },
+        body: buildForm('Bad Origin'),
+      }),
+      env,
+      ctx,
+    );
+    expect(badOrigin.status).toBe(403);
+
+    // Cross-site Sec-Fetch-Site rejected
+    const crossSite = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'Sec-Fetch-Site': 'cross-site', 'CF-Connecting-IP': '10.0.1.2' },
+        body: buildForm('Cross Site'),
+      }),
+      env,
+      ctx,
+    );
+    expect(crossSite.status).toBe(403);
+
+    // Authenticated mutating routes require X-Requested-With: fetch
+    const noXrwLogout = await app.fetch(
+      new Request('https://mewvoice.com/api/auth/logout', {
+        method: 'POST',
+        headers: { Cookie: `${HOST_COOKIE_NAME}=${token}` },
+      }),
+      env,
+      ctx,
+    );
+    expect(noXrwLogout.status).toBe(403);
+    expect(noXrwLogout.headers.get('Cache-Control')).toBe('private, no-store');
+
+    const noXrwPublish = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/abc/publish', {
+        method: 'POST',
+        headers: { Cookie: `${HOST_COOKIE_NAME}=${token}` },
+      }),
+      env,
+      ctx,
+    );
+    expect(noXrwPublish.status).toBe(403);
+
+    const noXrwVote = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/abc/vote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `${HOST_COOKIE_NAME}=${token}`,
+        },
+        body: JSON.stringify({ vote: 1 }),
+      }),
+      env,
+      ctx,
+    );
+    expect(noXrwVote.status).toBe(403);
+
+    const noXrwDelete = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/abc', {
+        method: 'DELETE',
+        headers: { Cookie: `${HOST_COOKIE_NAME}=${token}` },
+      }),
+      env,
+      ctx,
+    );
+    expect(noXrwDelete.status).toBe(403);
+  });
+
+  it('handles full build -> download -> publish -> list cursor -> vote -> preview -> download-published -> delete lifecycle', async () => {
+    const { env, packs, r2, getBatchCallCount } = createMockEnv();
+    const { ctx, flush } = createMockCtx();
     const ownerToken = await createJwtToken(
       { steam_id: '76561198000000001', persona_name: 'OwnerCat', avatar_url: '' },
       TEST_SECRET,
@@ -290,100 +591,155 @@ describe('worker HTTP routes integration', () => {
       TEST_SECRET,
     );
 
-    // 1. Build pack 1
+    // 1. Build pack 1 (anonymous build receives full UUID buildId and 256-bit claimToken)
     const buildRes1 = await app.fetch(
       new Request('https://mewvoice.com/api/voicepacks/build', {
         method: 'POST',
         headers: { 'CF-Connecting-IP': '10.0.0.1' },
-        body: buildForm('Pack One'),
+        body: buildForm('Pack One With A Very Long Valid Pack Name 123456'),
       }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(buildRes1.status).toBe(200);
-    const build1 = (await buildRes1.json()) as { id: string; sha256: string; downloadUrl: string };
+    const build1 = (await buildRes1.json()) as {
+      id: string;
+      packName: string;
+      sha256: string;
+      downloadUrl: string;
+      claimToken: string;
+    };
+    expect(build1.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(build1.packName.length).toBeLessThanOrEqual(64);
     expect(build1.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(build1.claimToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(packs.get(build1.id)?.claim_token_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(packs.get(build1.id)?.claim_token_hash).not.toBe(build1.claimToken);
 
-    // 2. Download unpublished build and verify SHA-256 header + bytes
+    // 2. Download unpublished build: verify SHA-256 header + bytes + private, no-store
     const dlRes = await app.fetch(
-      new Request(`https://mewvoice.com${build1.downloadUrl}`),
+      new Request(`https://mewvoice.com${build1.downloadUrl}`, {
+        headers: { 'CF-Connecting-IP': '10.0.0.1' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(dlRes.status).toBe(200);
     expect(dlRes.headers.get('X-MewVoice-SHA256')).toBe(build1.sha256);
+    expect(dlRes.headers.get('Cache-Control')).toBe('private, no-store');
     const dlBytes = await dlRes.arrayBuffer();
     expect(await sha256Hex(dlBytes)).toBe(build1.sha256);
 
-    // 3. Publish requires auth
+    // 3. Publish requires auth (401 when X-Requested-With present but no cookie)
     const unauthPub = await app.fetch(
-      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/publish`, { method: 'POST' }),
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/publish`, {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'fetch', 'CF-Connecting-IP': '10.0.0.1' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(unauthPub.status).toBe(401);
 
-    // 4. Publish streams builds/ -> library/, preserves sha256 metadata, deletes builds/
+    // 3b. Publish rejects logged-in user without valid claimToken (HIGH-01)
+    const stolenPub = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/publish`, {
+        method: 'POST',
+        headers: {
+          Cookie: `${HOST_COOKIE_NAME}=${otherToken}`,
+          'X-Requested-With': 'fetch',
+          'X-Build-Token': 'wrong-token',
+          'CF-Connecting-IP': '10.0.0.2',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(stolenPub.status).toBe(403);
+
+    // 4. Publish with valid X-Build-Token succeeds, clears claim_token_hash, deletes builds/
     const pubRes1 = await app.fetch(
       new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/publish`, {
         method: 'POST',
-        headers: { Cookie: `${COOKIE_NAME}=${ownerToken}` },
+        headers: {
+          Cookie: `${HOST_COOKIE_NAME}=${ownerToken}`,
+          'X-Requested-With': 'fetch',
+          'X-Build-Token': build1.claimToken,
+          'CF-Connecting-IP': '10.0.0.1',
+        },
       }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(pubRes1.status).toBe(200);
     expect(r2.has(`builds/${build1.id}.zip`)).toBe(false);
     expect(r2.get(`library/${build1.id}.zip`)?.customMetadata?.sha256).toBe(build1.sha256);
+    expect(packs.get(build1.id)?.claim_token_hash).toBeNull();
 
-    // Unpublished download route redirects once pack is published (Issue #132)
+    // Unpublished download route redirects once pack is published
     const oldDlAfterPublish = await app.fetch(
-      new Request(`https://mewvoice.com${build1.downloadUrl}`, { redirect: 'manual' }),
+      new Request(`https://mewvoice.com${build1.downloadUrl}`, {
+        redirect: 'manual',
+        headers: { 'CF-Connecting-IP': '10.0.0.1' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(oldDlAfterPublish.status).toBe(302);
     expect(oldDlAfterPublish.headers.get('Location')).toBe(`/api/voicepacks/${build1.id}/download-published`);
 
     // Unknown build ID still returns 404
     const missingDl = await app.fetch(
-      new Request('https://mewvoice.com/api/voicepacks/doesnotexist/download'),
+      new Request('https://mewvoice.com/api/voicepacks/doesnotexist/download', {
+        headers: { 'CF-Connecting-IP': '10.0.0.1' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(missingDl.status).toBe(404);
 
-    // Build & publish pack 2 for cursor pagination
+    // Build pack 2 while logged in -> creator steam_id can publish even without X-Build-Token
     const buildRes2 = await app.fetch(
       new Request('https://mewvoice.com/api/voicepacks/build', {
         method: 'POST',
-        headers: { 'CF-Connecting-IP': '10.0.0.2' },
+        headers: {
+          'CF-Connecting-IP': '10.0.0.2',
+          Cookie: `${HOST_COOKIE_NAME}=${ownerToken}`,
+        },
         body: buildForm('Pack Two'),
       }),
       env,
-      mockCtx,
+      ctx,
     );
     const build2 = (await buildRes2.json()) as { id: string };
-    // Ensure distinct created_at timestamps
-    const row1 = packs.get(build1.id)!;
-    const row2 = packs.get(build2.id)!;
-    row1.created_at = '2026-12-20T00:00:00.000Z';
-    row2.created_at = '2026-12-21T00:00:00.000Z';
+    expect(packs.get(build2.id)?.steam_id).toBe('76561198000000001');
 
-    await app.fetch(
+    // Distinct created_at timestamps (both within last 7 days)
+    const now = Date.now();
+    packs.get(build1.id)!.created_at = new Date(now - 2 * 60_000).toISOString();
+    packs.get(build2.id)!.created_at = new Date(now - 60_000).toISOString();
+
+    const pubRes2 = await app.fetch(
       new Request(`https://mewvoice.com/api/voicepacks/${build2.id}/publish`, {
         method: 'POST',
-        headers: { Cookie: `${COOKIE_NAME}=${ownerToken}` },
+        headers: {
+          Cookie: `${HOST_COOKIE_NAME}=${ownerToken}`,
+          'X-Requested-With': 'fetch',
+          'CF-Connecting-IP': '10.0.0.2',
+        },
       }),
       env,
-      mockCtx,
+      ctx,
     );
+    expect(pubRes2.status).toBe(200);
 
     // 5. Keyset cursor pagination across 2 pages of limit=1
     const page1Res = await app.fetch(
-      new Request('https://mewvoice.com/api/voicepacks?limit=1&sort=newest'),
+      new Request('https://mewvoice.com/api/voicepacks?limit=1&sort=newest', {
+        headers: { 'CF-Connecting-IP': '10.0.0.3' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(page1Res.status).toBe(200);
     const page1 = (await page1Res.json()) as { packs: { id: string }[]; hasMore: boolean; nextCursor: string | null };
@@ -392,9 +748,11 @@ describe('worker HTTP routes integration', () => {
     expect(page1.nextCursor).toBeTruthy();
 
     const page2Res = await app.fetch(
-      new Request(`https://mewvoice.com/api/voicepacks?limit=1&sort=newest&cursor=${encodeURIComponent(page1.nextCursor!)}`),
+      new Request(`https://mewvoice.com/api/voicepacks?limit=1&sort=newest&cursor=${encodeURIComponent(page1.nextCursor!)}`, {
+        headers: { 'CF-Connecting-IP': '10.0.0.3' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     const page2 = (await page2Res.json()) as { packs: { id: string }[]; hasMore: boolean; nextCursor: string | null };
     expect(page2.packs.map((p) => p.id)).toEqual([build1.id]);
@@ -403,109 +761,701 @@ describe('worker HTTP routes integration', () => {
 
     // 6. Download published pack increments downloads and sends SHA-256 header
     const pubDlRes = await app.fetch(
-      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/download-published`),
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/download-published`, {
+        headers: { 'CF-Connecting-IP': '10.0.0.3' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(pubDlRes.status).toBe(200);
     expect(pubDlRes.headers.get('X-MewVoice-SHA256')).toBe(build1.sha256);
     expect(packs.get(build1.id)?.downloads).toBe(1);
 
-    // 7. Voting requires auth and updates score
+    // 7. Voting validates auth, Content-Type, JSON object shape, and updates atomically via DB.batch
     const unauthVote = await app.fetch(
       new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/vote`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
         body: JSON.stringify({ vote: 1 }),
       }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(unauthVote.status).toBe(401);
+
+    const badCtVote = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/vote`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain',
+          'X-Requested-With': 'fetch',
+          Cookie: `${HOST_COOKIE_NAME}=${otherToken}`,
+        },
+        body: '{"vote":1}',
+      }),
+      env,
+      ctx,
+    );
+    expect(badCtVote.status).toBe(415);
+
+    const badJsonVote = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/vote`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+          Cookie: `${HOST_COOKIE_NAME}=${otherToken}`,
+        },
+        body: 'not-json{',
+      }),
+      env,
+      ctx,
+    );
+    expect(badJsonVote.status).toBe(400);
+
+    const nullBodyVote = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/vote`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+          Cookie: `${HOST_COOKIE_NAME}=${otherToken}`,
+        },
+        body: 'null',
+      }),
+      env,
+      ctx,
+    );
+    expect(nullBodyVote.status).toBe(400);
 
     const voteDown = await app.fetch(
       new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/vote`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Cookie: `${COOKIE_NAME}=${otherToken}`,
+          'X-Requested-With': 'fetch',
+          Cookie: `${HOST_COOKIE_NAME}=${otherToken}`,
         },
         body: JSON.stringify({ vote: -1 }),
       }),
       env,
-      mockCtx,
+      ctx,
     );
+    expect(voteDown.status).toBe(200);
     expect(await voteDown.json()).toEqual({ score: 0, userVote: -1 });
+    expect(getBatchCallCount()).toBe(1);
 
     const voteClear = await app.fetch(
       new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/vote`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Cookie: `${COOKIE_NAME}=${otherToken}`,
+          'X-Requested-With': 'fetch',
+          Cookie: `${HOST_COOKIE_NAME}=${otherToken}`,
         },
         body: JSON.stringify({ vote: 0 }),
       }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(await voteClear.json()).toEqual({ score: 1, userVote: 0 });
+    expect(getBatchCallCount()).toBe(2);
 
-    // 8. Delete enforces ownership and removes both D1 row and R2 object
+    // 8. Preview normalizes cache key (ignoring _t) and DELETE evicts preview cache keys
+    const prevRes = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/preview?action=normal&_t=99999&junk=1`, {
+        headers: { Origin: 'https://mewvoice.com', 'CF-Connecting-IP': '10.0.0.4' },
+      }),
+      env,
+      ctx,
+    );
+    expect(prevRes.status).toBe(200);
+    expect(prevRes.headers.get('Content-Type')).toBe('audio/wav');
+    await flush();
+    expect(cachePutKeys).toContain(`https://mewvoice.com/api/voicepacks/${build1.id}/preview?action=Normal`);
+    // Cached preview must NOT contain Access-Control-Allow-Origin
+    const cachedPreview = cacheStore.get(`https://mewvoice.com/api/voicepacks/${build1.id}/preview?action=Normal`);
+    expect(cachedPreview?.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    // Invalid preview action rejected with 400
+    const badActionPrev = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${build1.id}/preview?action=NotAnAction`, {
+        headers: { 'CF-Connecting-IP': '10.0.0.4' },
+      }),
+      env,
+      ctx,
+    );
+    expect(badActionPrev.status).toBe(400);
+
+    // 9. Delete enforces ownership, removes D1 + R2, and evicts preview cache keys
     const forbidDel = await app.fetch(
       new Request(`https://mewvoice.com/api/voicepacks/${build1.id}`, {
         method: 'DELETE',
-        headers: { Cookie: `${COOKIE_NAME}=${otherToken}` },
+        headers: {
+          Cookie: `${HOST_COOKIE_NAME}=${otherToken}`,
+          'X-Requested-With': 'fetch',
+        },
       }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(forbidDel.status).toBe(403);
 
     const okDel = await app.fetch(
       new Request(`https://mewvoice.com/api/voicepacks/${build1.id}`, {
         method: 'DELETE',
-        headers: { Cookie: `${COOKIE_NAME}=${ownerToken}` },
+        headers: {
+          Cookie: `${HOST_COOKIE_NAME}=${ownerToken}`,
+          'X-Requested-With': 'fetch',
+        },
       }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(okDel.status).toBe(200);
+    await flush();
     expect(packs.has(build1.id)).toBe(false);
     expect(r2.has(`library/${build1.id}.zip`)).toBe(false);
+    expect(cacheDeleteKeys).toContain(`https://mewvoice.com/api/voicepacks/${build1.id}/preview`);
+    expect(cacheDeleteKeys).toContain(`https://mewvoice.com/api/voicepacks/${build1.id}/preview?action=Normal`);
+    expect(cacheStore.has(`https://mewvoice.com/api/voicepacks/${build1.id}/preview?action=Normal`)).toBe(false);
   });
 
-  it('handles /api/auth/me and /api/auth/logout', async () => {
+  it('supports JSON { claimToken } publish, rejects expired builds, and returns 409 on publish race without deleting build', async () => {
+    const { env, packs, r2, votes, setForcePublishZeroChanges } = createMockEnv();
+    const { ctx } = createMockCtx();
+    const token = await createJwtToken(
+      { steam_id: '76561198000000001', persona_name: 'Owner', avatar_url: '' },
+      TEST_SECRET,
+    );
+
+    // Build A: publish via JSON body { claimToken }
+    const b1Res = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.1.0.1' },
+        body: buildForm('JSON Claim Pack'),
+      }),
+      env,
+      ctx,
+    );
+    const b1 = (await b1Res.json()) as { id: string; claimToken: string };
+    const pubJsonRes = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${b1.id}/publish`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+          Cookie: `${HOST_COOKIE_NAME}=${token}`,
+        },
+        body: JSON.stringify({ claimToken: b1.claimToken }),
+      }),
+      env,
+      ctx,
+    );
+    expect(pubJsonRes.status).toBe(200);
+
+    // Build B: expired (> 7 days old) cannot be published (404)
+    const b2Res = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.1.0.2' },
+        body: buildForm('Expired Pack'),
+      }),
+      env,
+      ctx,
+    );
+    const b2 = (await b2Res.json()) as { id: string; claimToken: string };
+    packs.get(b2.id)!.created_at = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const pubExpired = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${b2.id}/publish`, {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'fetch',
+          'X-Build-Token': b2.claimToken,
+          Cookie: `${HOST_COOKIE_NAME}=${token}`,
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(pubExpired.status).toBe(404);
+
+    // Build C: concurrent publish race (UPDATE changes === 0) returns 409 without deleting builds/ or voting
+    const b3Res = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.1.0.3' },
+        body: buildForm('Race Pack'),
+      }),
+      env,
+      ctx,
+    );
+    const b3 = (await b3Res.json()) as { id: string; claimToken: string };
+    setForcePublishZeroChanges(true);
+    const raceRes = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${b3.id}/publish`, {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'fetch',
+          'X-Build-Token': b3.claimToken,
+          Cookie: `${HOST_COOKIE_NAME}=${token}`,
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(raceRes.status).toBe(409);
+    expect(r2.has(`builds/${b3.id}.zip`)).toBe(true);
+    expect(votes.has(`${b3.id}:76561198000000001`)).toBe(false);
+  });
+
+  it('enforces streamed 50 MB upload cap, strict gender/string validation, clip cap, and R2 rollback on D1 failure', async () => {
+    const { env, r2, setFailNextPackInsert } = createMockEnv();
+    const { ctx } = createMockCtx();
+
+    // 1. Streamed >50 MB upload with spoofed small Content-Length header returns 413
+    const chunk = new Uint8Array(1024 * 1024); // 1 MB chunk reused
+    let sent = 0;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= MAX_UPLOAD_BYTES + 1024 * 1024) {
+          controller.close();
+          return;
+        }
+        sent += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    });
+    const bigRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'multipart/form-data; boundary=----test',
+          'Content-Length': '128',
+          'CF-Connecting-IP': '10.2.0.1',
+        },
+        body: hugeStream,
+        // @ts-expect-error Node undici Request requires duplex for ReadableStream bodies
+        duplex: 'half',
+      }),
+      env,
+      ctx,
+    );
+    expect(bigRes.status).toBe(413);
+    expect(r2.size).toBe(0);
+
+    // 1b. Total WAV bytes > 40 MiB (even under 50 MiB HTTP body) returns 413
+    const fdHugeWavs = new FormData();
+    fdHugeWavs.append('name', 'Huge Wavs');
+    fdHugeWavs.append('gender', 'male');
+    const nineSecWav = makeValidWavBlob(9.5); // 837,944 B each; 51 clips = 42.7 MB (> 40 MiB, < 50 MiB)
+    for (let i = 0; i < 51; i++) {
+      fdHugeWavs.append('clips', nineSecWav, `normal${i + 1}.wav`);
+      fdHugeWavs.append('clip_actions', 'Normal');
+    }
+    const hugeWavsRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.2.0.6' },
+        body: fdHugeWavs,
+      }),
+      env,
+      ctx,
+    );
+    expect(hugeWavsRes.status).toBe(413);
+    expect(r2.size).toBe(0);
+
+    // 2. Invalid gender rejected with 400 BEFORE R2 upload
+    const badGenderRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.2.0.2' },
+        body: buildForm('Bad Gender', { gender: 'nonbinary' }),
+      }),
+      env,
+      ctx,
+    );
+    expect(badGenderRes.status).toBe(400);
+    expect(r2.size).toBe(0);
+
+    // 3. File passed for string field rejected with 400 BEFORE R2 upload
+    const fdBadField = new FormData();
+    fdBadField.append('name', new Blob(['x']), 'name.txt');
+    fdBadField.append('gender', 'male');
+    fdBadField.append('clips', makeValidWavBlob(0.1), 'normal1.wav');
+    fdBadField.append('clip_actions', 'Normal');
+    const badFieldRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.2.0.3' },
+        body: fdBadField,
+      }),
+      env,
+      ctx,
+    );
+    expect(badFieldRes.status).toBe(400);
+    expect(r2.size).toBe(0);
+
+    // 4. >100 clips rejected with 400
+    const tooManyClipsRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.2.0.4' },
+        body: buildForm('Too Many Clips', { clipCount: 101 }),
+      }),
+      env,
+      ctx,
+    );
+    expect(tooManyClipsRes.status).toBe(400);
+    expect(r2.size).toBe(0);
+
+    // 5. D1 INSERT failure deletes uploaded R2 object
+    setFailNextPackInsert(true);
+    const d1FailRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.2.0.5' },
+        body: buildForm('D1 Fail Pack'),
+      }),
+      env,
+      ctx,
+    );
+    expect(d1FailRes.status).toBe(500);
+    expect(r2.size).toBe(0);
+  });
+
+  it('computes and backfills X-MewVoice-SHA256 for legacy R2 objects missing sha256 customMetadata', async () => {
+    const { env, packs, r2 } = createMockEnv();
+    const { ctx, flush } = createMockCtx();
+    const legacyBytes = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4, 5, 6]);
+    const expectedSha = await sha256Hex(legacyBytes.buffer);
+
+    // Legacy unpublished build without customMetadata.sha256
+    packs.set('legacybuild1', {
+      id: 'legacybuild1',
+      name: 'Legacy Build',
+      author: 'Old',
+      gender: 'male',
+      description: '',
+      clip_counts: '{"Normal":1}',
+      created_at: new Date().toISOString(),
+      downloads: 0,
+      score: 0,
+      steam_id: null,
+      steam_name: null,
+      steam_avatar: null,
+      r2_key: 'builds/legacybuild1.zip',
+      published: 0,
+    });
+    r2.set('builds/legacybuild1.zip', {
+      bytes: legacyBytes,
+      httpMetadata: { contentType: 'application/zip' },
+    });
+
+    const dlBuild = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/legacybuild1/download', {
+        headers: { 'CF-Connecting-IP': '10.3.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(dlBuild.status).toBe(200);
+    expect(dlBuild.headers.get('X-MewVoice-SHA256')).toBe(expectedSha);
+    expect(dlBuild.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(await sha256Hex(await dlBuild.arrayBuffer())).toBe(expectedSha);
+    await flush();
+    expect(r2.get('builds/legacybuild1.zip')?.customMetadata?.sha256).toBe(expectedSha);
+
+    // Legacy published pack without customMetadata.sha256
+    packs.set('legacypub1', {
+      id: 'legacypub1',
+      name: 'Legacy Published',
+      author: 'Old',
+      gender: 'female',
+      description: '',
+      clip_counts: '{"Normal":1}',
+      created_at: new Date().toISOString(),
+      downloads: 0,
+      score: 1,
+      steam_id: '76561198000000001',
+      steam_name: 'OldUser',
+      steam_avatar: '',
+      r2_key: 'library/legacypub1.zip',
+      published: 1,
+    });
+    r2.set('library/legacypub1.zip', {
+      bytes: legacyBytes,
+      httpMetadata: { contentType: 'application/zip' },
+    });
+
+    const dlPub = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/legacypub1/download-published', {
+        headers: { 'CF-Connecting-IP': '10.3.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(dlPub.status).toBe(200);
+    expect(dlPub.headers.get('X-MewVoice-SHA256')).toBe(expectedSha);
+    await flush();
+    expect(r2.get('library/legacypub1.zip')?.customMetadata?.sha256).toBe(expectedSha);
+  });
+
+  it('normalizes GET / cache keys, strips CORS headers from cache, respects CACHE_TTL_SECONDS=0, and escapes LIKE wildcards', async () => {
+    const { env, sqlQueries } = createMockEnv();
+    const { ctx, flush } = createMockCtx();
+
+    // Request with unknown cache-busting params and Origin header
+    const res1 = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?sort=top&_t=111&unknown=abc', {
+        headers: { Origin: 'https://mewvoice.com', 'CF-Connecting-IP': '10.4.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get('Access-Control-Allow-Origin')).toBe('https://mewvoice.com');
+    await flush();
+
+    const expectedKey = 'https://mewvoice.com/api/voicepacks?offset=0&limit=20&sort=top&gender=all&minScore=0';
+    expect(cachePutKeys).toEqual([expectedKey]);
+    expect(cacheStore.get(expectedKey)?.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    // Second request with different _t hits the SAME normalized cache entry and gets fresh CORS header
+    const queriesBeforeHit = sqlQueries.length;
+    const res2 = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?sort=top&_t=222', {
+        headers: { Origin: 'https://mewvoice.com', 'CF-Connecting-IP': '10.4.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(res2.status).toBe(200);
+    expect(res2.headers.get('Access-Control-Allow-Origin')).toBe('https://mewvoice.com');
+    expect(sqlQueries.length).toBe(queriesBeforeHit);
+
+    // CACHE_TTL_SECONDS='0' disables caching completely
+    const { env: noCacheEnv } = createMockEnv({ CACHE_TTL_SECONDS: '0' });
+    cachePutKeys.length = 0;
+    const resNoCache = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?sort=newest', {
+        headers: { 'CF-Connecting-IP': '10.4.0.2' },
+      }),
+      noCacheEnv,
+      ctx,
+    );
+    expect(resNoCache.status).toBe(200);
+    expect(resNoCache.headers.get('Cache-Control')).toBe('no-store');
+    await flush();
+    expect(cachePutKeys).toHaveLength(0);
+
+    // Escapes %, _, and \ in LIKE ? ESCAPE '\'
+    const resSearch = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?q=' + encodeURIComponent('100%_cat\\meow'), {
+        headers: { 'CF-Connecting-IP': '10.4.0.3' },
+      }),
+      env,
+      ctx,
+    );
+    expect(resSearch.status).toBe(200);
+    const likeQuery = sqlQueries.find((entry) => entry.sql.includes("ESCAPE '\\'"));
+    expect(likeQuery).toBeDefined();
+    expect(likeQuery?.bound).toContain('%100\\%\\_cat\\\\meow%');
+  });
+
+  it('enforces Steam OpenID login CSRF state cookie, single-use nonce replay protection, and restricted DEV_STEAM_ID bypass', async () => {
+    const { env, openidNonces } = createMockEnv();
+    const { ctx } = createMockCtx();
+
+    // 1. /steam/login sets mewvoice_oauth_state cookie and appends ?state= to openid.return_to
+    const loginRes = await app.fetch(
+      new Request('https://mewvoice.com/api/auth/steam/login', {
+        headers: { 'CF-Connecting-IP': '10.5.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(loginRes.status).toBe(302);
+    expect(loginRes.headers.get('Cache-Control')).toBe('private, no-store');
+
+    const location = new URL(loginRes.headers.get('Location')!);
+    expect(`${location.origin}${location.pathname}`).toBe(STEAM_OPENID_URL);
+    const returnToUrl = new URL(location.searchParams.get('openid.return_to')!);
+    const state = returnToUrl.searchParams.get('state')!;
+    expect(state).toMatch(/^[0-9a-f]{32}$/);
+
+    const loginCookies = loginRes.headers.getSetCookie();
+    const stateCookie = loginCookies.find((c) => c.startsWith(`mewvoice_oauth_state=${state}`));
+    expect(stateCookie).toBeDefined();
+    expect(stateCookie).toContain('HttpOnly');
+    expect(stateCookie).toContain('SameSite=Lax');
+    expect(stateCookie).toContain('Secure');
+    expect(stateCookie).toContain('Path=/api/auth/steam/callback');
+    expect(stateCookie).toContain('Max-Age=300');
+
+    // 2. Callback with mismatched state fails AND deletes mewvoice_oauth_state cookie
+    const badStateCb = await app.fetch(
+      new Request(`https://mewvoice.com/api/auth/steam/callback?state=${state}`, {
+        headers: {
+          Cookie: 'mewvoice_oauth_state=ffffffffffffffffffffffffffffffff',
+          'CF-Connecting-IP': '10.5.0.1',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(badStateCb.status).toBe(302);
+    expect(badStateCb.headers.get('Location')).toBe('https://mewvoice.com/?auth_error=1');
+    expect(badStateCb.headers.getSetCookie().some((c) => c.startsWith('mewvoice_oauth_state=;') && c.includes('Max-Age=0'))).toBe(true);
+
+    // 3. Valid callback succeeds, records nonce in D1, sets __Host-mewvoice_session
+    const nowIso = `${new Date().toISOString().slice(0, 19)}Z`;
+    const nonce = `${nowIso}singleUseNonce`;
+    const steamId = '76561198098765432';
+    const cbParams = new URLSearchParams({
+      state,
+      'openid.ns': 'http://specs.openid.net/auth/2.0',
+      'openid.mode': 'id_res',
+      'openid.op_endpoint': STEAM_OPENID_URL,
+      'openid.claimed_id': `https://steamcommunity.com/openid/id/${steamId}`,
+      'openid.identity': `https://steamcommunity.com/openid/id/${steamId}`,
+      'openid.return_to': `https://mewvoice.com/api/auth/steam/callback?state=${state}`,
+      'openid.response_nonce': nonce,
+      'openid.assoc_handle': 'assoc-1',
+      'openid.signed': 'op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle',
+      'openid.sig': 'valid-sig',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response('ns:http://specs.openid.net/auth/2.0\nis_valid:true\n', { status: 200 }),
+    );
+
+    const okCb = await app.fetch(
+      new Request(`https://mewvoice.com/api/auth/steam/callback?${cbParams.toString()}`, {
+        headers: {
+          Cookie: `mewvoice_oauth_state=${state}`,
+          'CF-Connecting-IP': '10.5.0.1',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(okCb.status).toBe(302);
+    expect(okCb.headers.get('Location')).toBe('https://mewvoice.com');
+    expect(openidNonces.has(nonce)).toBe(true);
+    const cbCookies = okCb.headers.getSetCookie();
+    expect(cbCookies.some((c) => c.startsWith(`${HOST_COOKIE_NAME}=`) && c.includes('Secure') && c.includes('HttpOnly'))).toBe(true);
+
+    // 4. Replaying the exact same response_nonce is rejected (CRIT-01 replay protection)
+    const replayCb = await app.fetch(
+      new Request(`https://mewvoice.com/api/auth/steam/callback?${cbParams.toString()}`, {
+        headers: {
+          Cookie: `mewvoice_oauth_state=${state}`,
+          'CF-Connecting-IP': '10.5.0.1',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(replayCb.status).toBe(302);
+    expect(replayCb.headers.get('Location')).toBe('https://mewvoice.com/?auth_error=1');
+
+    // 5. DEV_STEAM_ID bypass is rejected on non-localhost HTTP origins and HTTPS origins
+    const { env: httpProdEnv } = createMockEnv({
+      SITE_ORIGIN: 'http://mewvoice.com',
+      DEV_STEAM_ID: steamId,
+    });
+    const noBypassHttpProd = await app.fetch(
+      new Request('http://mewvoice.com/api/auth/steam/login', {
+        headers: { 'CF-Connecting-IP': '10.5.0.2' },
+      }),
+      httpProdEnv,
+      ctx,
+    );
+    expect(noBypassHttpProd.headers.get('Location')?.startsWith(STEAM_OPENID_URL)).toBe(true);
+
+    // Allowed strictly on http://localhost or http://127.0.0.1
+    const { env: localDevEnv } = createMockEnv({
+      SITE_ORIGIN: 'http://127.0.0.1:5173',
+      DEV_STEAM_ID: steamId,
+    });
+    const localBypass = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/auth/steam/login', {
+        headers: { 'CF-Connecting-IP': '10.5.0.3' },
+      }),
+      localDevEnv,
+      ctx,
+    );
+    expect(localBypass.status).toBe(302);
+    expect(localBypass.headers.get('Location')).toBe('http://127.0.0.1:5173');
+    expect(localBypass.headers.getSetCookie().some((c) => c.startsWith(`${COOKIE_NAME}=`))).toBe(true);
+  });
+
+  it('handles /api/auth/me (__Host- cookie on HTTPS) and /api/auth/logout clearing both cookies', async () => {
     const { env } = createMockEnv();
-    const anon = await app.fetch(new Request('https://mewvoice.com/api/auth/me'), env, mockCtx);
+    const { ctx } = createMockCtx();
+
+    const anon = await app.fetch(new Request('https://mewvoice.com/api/auth/me'), env, ctx);
+    expect(anon.headers.get('Cache-Control')).toBe('private, no-store');
     expect(await anon.json()).toEqual({ user: null });
 
     const token = await createJwtToken(
-      { steam_id: '42', persona_name: 'Mew', avatar_url: 'https://example.com/a.png' },
+      { steam_id: '42', persona_name: 'Mew', avatar_url: 'https://avatars.steamstatic.com/a.png' },
       TEST_SECRET,
     );
-    const me = await app.fetch(
+
+    // Legacy non-__Host- cookie is ignored on HTTPS
+    const legacyIgnored = await app.fetch(
       new Request('https://mewvoice.com/api/auth/me', {
         headers: { Cookie: `${COOKIE_NAME}=${token}` },
       }),
       env,
-      mockCtx,
+      ctx,
+    );
+    expect(await legacyIgnored.json()).toEqual({ user: null });
+
+    // __Host- cookie authenticates cleanly
+    const me = await app.fetch(
+      new Request('https://mewvoice.com/api/auth/me', {
+        headers: { Cookie: `${HOST_COOKIE_NAME}=${token}` },
+      }),
+      env,
+      ctx,
     );
     expect(await me.json()).toEqual({
-      user: { steamId: '42', personaName: 'Mew', avatarUrl: 'https://example.com/a.png' },
+      user: { steamId: '42', personaName: 'Mew', avatarUrl: 'https://avatars.steamstatic.com/a.png' },
     });
 
+    // Logout deletes BOTH __Host-mewvoice_session and legacy mewvoice_session with matching flags
     const out = await app.fetch(
-      new Request('https://mewvoice.com/api/auth/logout', { method: 'POST' }),
+      new Request('https://mewvoice.com/api/auth/logout', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'fetch' },
+      }),
       env,
-      mockCtx,
+      ctx,
     );
     expect(out.status).toBe(200);
-    expect(out.headers.get('Set-Cookie')).toContain(`${COOKIE_NAME}=`);
+    expect(out.headers.get('Cache-Control')).toBe('private, no-store');
+    const cookies = out.headers.getSetCookie();
+    const hostDel = cookies.find((c) => c.startsWith(`${HOST_COOKIE_NAME}=`));
+    const legacyDel = cookies.find((c) => c.startsWith(`${COOKIE_NAME}=`));
+    expect(hostDel).toContain('HttpOnly');
+    expect(hostDel).toContain('SameSite=Lax');
+    expect(hostDel).toContain('Secure');
+    expect(hostDel).toContain('Path=/');
+    expect(legacyDel).toContain('HttpOnly');
+    expect(legacyDel).toContain('SameSite=Lax');
+    expect(legacyDel).toContain('Secure');
+    expect(legacyDel).toContain('Path=/');
   });
 
-  it('rate-limits POST /api/voicepacks/build with 429 and Retry-After', async () => {
+  it('rate-limits build, download, download-published, list, and delete routes', async () => {
     const { env } = createMockEnv();
+    const { ctx } = createMockCtx();
+
+    // Build limit = 10
     for (let i = 0; i < 10; i++) {
       const r = await app.fetch(
         new Request('https://mewvoice.com/api/voicepacks/build', {
@@ -514,21 +1464,106 @@ describe('worker HTTP routes integration', () => {
           body: buildForm(`RL ${i}`),
         }),
         env,
-        mockCtx,
+        ctx,
       );
       expect(r.status).toBe(200);
     }
-
-    const blocked = await app.fetch(
+    const blockedBuild = await app.fetch(
       new Request('https://mewvoice.com/api/voicepacks/build', {
         method: 'POST',
         headers: { 'CF-Connecting-IP': '192.0.2.55' },
         body: buildForm('RL blocked'),
       }),
       env,
-      mockCtx,
+      ctx,
     );
-    expect(blocked.status).toBe(429);
-    expect(Number(blocked.headers.get('Retry-After'))).toBeGreaterThan(0);
+    expect(blockedBuild.status).toBe(429);
+    expect(Number(blockedBuild.headers.get('Retry-After'))).toBeGreaterThan(0);
+
+    // Download-build limit = 30
+    for (let i = 0; i < 30; i++) {
+      const r = await app.fetch(
+        new Request('https://mewvoice.com/api/voicepacks/missing/download', {
+          headers: { 'CF-Connecting-IP': '192.0.2.56' },
+        }),
+        env,
+        ctx,
+      );
+      expect(r.status).toBe(404);
+    }
+    const blockedDl = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/missing/download', {
+        headers: { 'CF-Connecting-IP': '192.0.2.56' },
+      }),
+      env,
+      ctx,
+    );
+    expect(blockedDl.status).toBe(429);
+
+    // Download-published limit = 60
+    for (let i = 0; i < 60; i++) {
+      const r = await app.fetch(
+        new Request('https://mewvoice.com/api/voicepacks/missing/download-published', {
+          headers: { 'CF-Connecting-IP': '192.0.2.57' },
+        }),
+        env,
+        ctx,
+      );
+      expect(r.status).toBe(404);
+    }
+    expect(
+      (await app.fetch(
+        new Request('https://mewvoice.com/api/voicepacks/missing/download-published', {
+          headers: { 'CF-Connecting-IP': '192.0.2.57' },
+        }),
+        env,
+        ctx,
+      )).status,
+    ).toBe(429);
+
+    // Delete limit = 30
+    for (let i = 0; i < 30; i++) {
+      const r = await app.fetch(
+        new Request('https://mewvoice.com/api/voicepacks/missing', {
+          method: 'DELETE',
+          headers: { 'CF-Connecting-IP': '192.0.2.58', 'X-Requested-With': 'fetch' },
+        }),
+        env,
+        ctx,
+      );
+      expect(r.status).toBe(401);
+    }
+    expect(
+      (await app.fetch(
+        new Request('https://mewvoice.com/api/voicepacks/missing', {
+          method: 'DELETE',
+          headers: { 'CF-Connecting-IP': '192.0.2.58', 'X-Requested-With': 'fetch' },
+        }),
+        env,
+        ctx,
+      )).status,
+    ).toBe(429);
+
+    // List limit = 120
+    const { env: noCacheEnv } = createMockEnv({ CACHE_TTL_SECONDS: '0' });
+    for (let i = 0; i < 120; i++) {
+      const r = await app.fetch(
+        new Request('https://mewvoice.com/api/voicepacks', {
+          headers: { 'CF-Connecting-IP': '192.0.2.59' },
+        }),
+        noCacheEnv,
+        ctx,
+      );
+      expect(r.status).toBe(200);
+    }
+    expect(
+      (await app.fetch(
+        new Request('https://mewvoice.com/api/voicepacks', {
+          headers: { 'CF-Connecting-IP': '192.0.2.59' },
+        }),
+        noCacheEnv,
+        ctx,
+      )).status,
+    ).toBe(429);
   });
 });

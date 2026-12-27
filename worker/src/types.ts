@@ -41,6 +41,7 @@ export interface PackRow {
   steam_avatar: string | null;
   r2_key: string;
   published: number;
+  claim_token_hash?: string | null;
 }
 
 /** Pack row with joined vote data */

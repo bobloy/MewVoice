@@ -1,11 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import JSZip from 'jszip';
 import {
   buildVoicePackZip,
   listWavFiles,
   extractFile,
+  extractRandomPreviewWav,
   MEWVOICE_TOOL_VERSION,
   MAX_PACK_ZIP_BYTES,
+  MAX_ZIP_ENTRIES,
+  MAX_PREVIEW_WAV_BYTES,
 } from '../lib/zip';
 
 function sampleWavBytes(): ArrayBuffer {
@@ -13,6 +16,10 @@ function sampleWavBytes(): ArrayBuffer {
 }
 
 describe('zip helpers', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('builds a pack zip with metadata, modinfo.gon, .gon, and WAV files', async () => {
     const zipBuf = await buildVoicePackZip(
       'custom_test_abc12345',
@@ -79,5 +86,50 @@ describe('zip helpers', () => {
     const oversized = { byteLength: MAX_PACK_ZIP_BYTES + 1 } as ArrayBuffer;
     await expect(listWavFiles(oversized)).rejects.toThrow(/maximum allowed size/i);
     await expect(extractFile(oversized, 'x.wav')).rejects.toThrow(/maximum allowed size/i);
+    await expect(extractRandomPreviewWav(oversized)).rejects.toThrow(/maximum allowed size/i);
+  });
+
+  it('extractRandomPreviewWav parses JSZip.loadAsync once and filters by action', async () => {
+    const zipBuf = await buildVoicePackZip(
+      'custom_prev_1',
+      {
+        name: 'Prev',
+        author: 'A',
+        gender: 'male',
+        description: '',
+        pack_name: 'custom_prev_1',
+        build_id: '1',
+        clip_counts: { Normal: 1, Hit: 1 },
+        created_at: '2026-12-21T00:00:00.000Z',
+        tool_version: MEWVOICE_TOOL_VERSION,
+      },
+      [
+        { action: 'Normal', index: 1, data: new Uint8Array([1, 2, 3, 4]).buffer },
+        { action: 'Hit', index: 1, data: new Uint8Array([9, 8, 7, 6]).buffer },
+      ],
+    );
+
+    const loadSpy = vi.spyOn(JSZip, 'loadAsync');
+    const hitBytes = await extractRandomPreviewWav(zipBuf, 'Hit');
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(hitBytes!)).toEqual(new Uint8Array([9, 8, 7, 6]));
+
+    expect(await extractRandomPreviewWav(zipBuf, 'Sing')).toBeNull();
+  });
+
+  it('rejects ZIP archives exceeding MAX_ZIP_ENTRIES or MAX_PREVIEW_WAV_BYTES', async () => {
+    const manyEntriesZip = new JSZip();
+    for (let i = 0; i <= MAX_ZIP_ENTRIES; i++) {
+      manyEntriesZip.file(`f${i}.wav`, new Uint8Array([1, 2]));
+    }
+    const manyBuf = await manyEntriesZip.generateAsync({ type: 'arraybuffer', compression: 'STORE' });
+    await expect(extractRandomPreviewWav(manyBuf)).rejects.toThrow(/entry count/i);
+
+    // Highly compressible >2 MiB WAV (mini ZIP bomb)
+    const bombZip = new JSZip();
+    bombZip.file('audio/voices/bomb/normal1.wav', new Uint8Array(MAX_PREVIEW_WAV_BYTES + 1024));
+    const bombBuf = await bombZip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
+    expect(bombBuf.byteLength).toBeLessThan(100_000);
+    await expect(extractRandomPreviewWav(bombBuf)).rejects.toThrow(/uncompressed size/i);
   });
 });

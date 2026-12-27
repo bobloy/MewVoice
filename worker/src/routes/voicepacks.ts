@@ -1,47 +1,226 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import type { Env, PackRowWithVote } from '../types';
 import { VALID_ACTIONS, RECOMMENDED_CLIPS, packRowToMeta } from '../types';
 import { validateWav } from '../lib/wav';
-import { buildVoicePackZip, listWavFiles, extractFile, MEWVOICE_TOOL_VERSION } from '../lib/zip';
+import {
+  buildVoicePackZip,
+  extractRandomPreviewWav,
+  MEWVOICE_TOOL_VERSION,
+  MAX_PACK_ZIP_BYTES,
+} from '../lib/zip';
+import { randomHex, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { getCurrentUser, requireUser } from './auth';
 import { rateLimit } from '../lib/rateLimit';
 import { encodePackCursor, decodePackCursor } from '../lib/cursor';
 
 export const voicepackRoutes = new Hono<{ Bindings: Env }>();
 
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_CLIP_COUNT = 100;
+const MAX_TOTAL_WAV_BYTES = 40 * 1024 * 1024; // 40 MB
+const SHA256_HEADER = 'X-MewVoice-SHA256';
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SAFE_PACK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Hex-encoded SHA-256 of a buffer, used so clients can verify downloads. */
-async function sha256Hex(data: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+const VALID_ACTION_SET = new Set<string>(VALID_ACTIONS);
+const VALID_ACTION_CANONICAL = new Map<string, string>(
+  VALID_ACTIONS.map((a) => [a.toLowerCase(), a]),
+);
+
+/** Read a ReadableStream into a Uint8Array, aborting immediately if byte count exceeds maxBytes. */
+async function readStreamWithLimit(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (!stream) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const result = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
 }
 
-const SHA256_HEADER = 'X-MewVoice-SHA256';
+/** Extract a single optional string field from FormData; fails if duplicated or non-string (e.g. File). */
+function getSingleStringField(
+  fd: FormData,
+  field: string,
+  defaultValue: string,
+): { ok: true; value: string } | { ok: false } {
+  const values = fd.getAll(field);
+  if (values.length === 0) return { ok: true, value: defaultValue };
+  if (values.length > 1) return { ok: false };
+  if (typeof values[0] !== 'string') return { ok: false };
+  return { ok: true, value: values[0] };
+}
+
+/** Parse CACHE_TTL_SECONDS accurately, honoring explicit '0' to disable caching. */
+function parseCacheTtlSeconds(raw: string | undefined, defaultTtl = 60): number {
+  if (raw === undefined || raw.trim() === '') return defaultTtl;
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isNaN(parsed)) return defaultTtl;
+  return Math.max(0, parsed);
+}
+
+/** Escape SQL LIKE wildcards (%, _, \) when paired with ESCAPE '\'. */
+function escapeLikePattern(input: string): string {
+  return input.replace(/[\\%_]/g, '\\$&');
+}
+
+/** Clone a Response for caches.default without request-specific CORS or cookie headers. */
+function cloneForCache(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const key of [...headers.keys()]) {
+    const lower = key.toLowerCase();
+    if (lower.startsWith('access-control-') || lower === 'set-cookie' || lower === 'vary') {
+      headers.delete(key);
+    }
+  }
+  return new Response(response.clone().body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/** Return a mutable Response copy from a caches.default hit so outer middleware can attach headers. */
+function mutableFromCached(cached: Response): Response {
+  return new Response(cached.body, {
+    status: cached.status,
+    statusText: cached.statusText,
+    headers: new Headers(cached.headers),
+  });
+}
+
+/**
+ * Serve an R2 pack ZIP with guaranteed 64-hex X-MewVoice-SHA256.
+ * For legacy pre-v0.4.0 objects lacking valid customMetadata.sha256, reads bytes bounded
+ * by MAX_PACK_ZIP_BYTES, computes SHA-256, and backfills R2 metadata via waitUntil.
+ */
+async function servePackZipWithSha256(
+  c: Context<{ Bindings: Env }>,
+  r2Key: string,
+  packId: string,
+  extraHeaders?: Record<string, string>,
+): Promise<Response | null> {
+  const obj = await c.env.PACKS_BUCKET.get(r2Key);
+  if (!obj) return null;
+
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename="mewgenics_voicepack_${packId}.zip"`,
+    ...extraHeaders,
+  };
+
+  const existingSha = obj.customMetadata?.sha256?.toLowerCase();
+  if (existingSha && SHA256_HEX_RE.test(existingSha)) {
+    baseHeaders[SHA256_HEADER] = existingSha;
+    return new Response(obj.body, { headers: baseHeaders });
+  }
+
+  // Legacy object without valid sha256 customMetadata: compute bounded and backfill
+  if (typeof obj.size === 'number' && obj.size > MAX_PACK_ZIP_BYTES) {
+    return c.json({ detail: 'Voice pack exceeds maximum allowed size' }, 500);
+  }
+
+  const bytes = await readStreamWithLimit(obj.body, MAX_PACK_ZIP_BYTES);
+  if (!bytes) {
+    return c.json({ detail: 'Voice pack exceeds maximum allowed size' }, 500);
+  }
+
+  const computedSha = await sha256Hex(bytes);
+  baseHeaders[SHA256_HEADER] = computedSha;
+
+  const backfillBytes = bytes.slice();
+  c.executionCtx.waitUntil(
+    c.env.PACKS_BUCKET.put(r2Key, backfillBytes, {
+      httpMetadata: obj.httpMetadata ?? { contentType: 'application/zip' },
+      customMetadata: {
+        ...(obj.customMetadata ?? {}),
+        sha256: computedSha,
+      },
+    }).catch(() => {
+      // Best-effort backfill; response already carries the computed SHA-256
+    }),
+  );
+
+  return new Response(bytes, { headers: baseHeaders });
+}
 
 /** Build a voice pack from uploaded WAV clips */
 voicepackRoutes.post('/build', rateLimit({ bucket: 'build', limit: 10, windowMs: 10 * 60_000 }), async (c) => {
-  const contentLength = parseInt(c.req.header('content-length') || '0');
-  if (contentLength > MAX_UPLOAD_BYTES) {
+  const rawContentLength = c.req.header('content-length');
+  if (rawContentLength !== undefined) {
+    const contentLength = Number(rawContentLength);
+    if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > MAX_UPLOAD_BYTES) {
+      return c.json({ detail: 'Upload too large (max 50 MB)' }, 413);
+    }
+  }
+
+  // Enforce actual streamed byte limit regardless of Content-Length header
+  const rawBytes = await readStreamWithLimit(c.req.raw.body, MAX_UPLOAD_BYTES);
+  if (!rawBytes) {
     return c.json({ detail: 'Upload too large (max 50 MB)' }, 413);
   }
 
-  const body = await c.req.parseBody({ all: true });
+  const contentType = c.req.header('content-type') || '';
+  let formData: FormData;
+  try {
+    formData = await new Response(rawBytes, {
+      headers: { 'Content-Type': contentType },
+    }).formData();
+  } catch {
+    return c.json({ detail: 'Invalid multipart form data' }, 400);
+  }
 
-  const name = String(body['name'] || '');
-  const author = String(body['author'] || '');
-  const gender = String(body['gender'] || 'male');
-  const description = String(body['description'] || '');
+  // Validate text fields strictly before WAV validation, ZIP build, or R2 upload
+  const nameField = getSingleStringField(formData, 'name', '');
+  const authorField = getSingleStringField(formData, 'author', '');
+  const genderField = getSingleStringField(formData, 'gender', 'male');
+  const descriptionField = getSingleStringField(formData, 'description', '');
 
-  // Input validation
+  if (!nameField.ok || !authorField.ok || !genderField.ok || !descriptionField.ok) {
+    return c.json({ detail: 'Metadata fields must be strings' }, 400);
+  }
+
+  const name = nameField.value;
+  const author = authorField.value;
+  const gender = genderField.value;
+  const description = descriptionField.value;
+
   if (name.length > 50) return c.json({ detail: 'Pack name must be 50 characters or less' }, 400);
   if (description.length > 200) return c.json({ detail: 'Description must be 200 characters or less' }, 400);
   if (author.length > 50) return c.json({ detail: 'Author must be 50 characters or less' }, 400);
   if (!name.trim()) return c.json({ detail: 'Pack name is required' }, 400);
+  if (gender !== 'male' && gender !== 'female') {
+    return c.json({ detail: 'Gender must be "male" or "female"' }, 400);
+  }
 
   // Parse clips and actions
-  const clipFiles = Array.isArray(body['clips']) ? body['clips'] : body['clips'] ? [body['clips']] : [];
-  const clipActions = Array.isArray(body['clip_actions']) ? body['clip_actions'] : body['clip_actions'] ? [body['clip_actions']] : [];
+  const clipFiles = formData.getAll('clips');
+  const clipActions = formData.getAll('clip_actions');
 
   if (clipFiles.length !== clipActions.length) {
     return c.json({ detail: 'clips and clip_actions count mismatch' }, 400);
@@ -49,35 +228,50 @@ voicepackRoutes.post('/build', rateLimit({ bucket: 'build', limit: 10, windowMs:
   if (clipFiles.length === 0) {
     return c.json({ detail: 'No clips provided' }, 400);
   }
+  if (clipFiles.length > MAX_CLIP_COUNT) {
+    return c.json({ detail: `Too many clips (max ${MAX_CLIP_COUNT})` }, 400);
+  }
 
-  const validActions = new Set<string>(VALID_ACTIONS);
   for (const a of clipActions) {
-    if (!validActions.has(String(a))) {
-      return c.json({ detail: `Invalid action: ${a}` }, 400);
+    if (typeof a !== 'string' || !VALID_ACTION_SET.has(a)) {
+      return c.json({ detail: `Invalid action: ${String(a)}` }, 400);
     }
   }
 
-  // Generate build ID and pack name
-  const buildId = crypto.randomUUID().slice(0, 8);
-  let safeName = name.toLowerCase().replace(/ /g, '_').replace(/[^a-z0-9_]/g, '').replace(/^_+|_+$/g, '').slice(0, 40);
+  // Generate 128-bit build ID, <=64-char Desktop-compatible packName, and 256-bit claimToken
+  const buildId = crypto.randomUUID();
+  let safeName = name
+    .toLowerCase()
+    .replace(/ /g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24);
   if (!safeName) safeName = 'custom';
-  const packName = `custom_${safeName}_${buildId}`;
+  const packName = `custom_${safeName}_${buildId.slice(0, 8)}`;
 
-  // Group clips by action and validate WAV headers
+  // Group clips by action, enforce total WAV byte cap, and validate WAV headers
   const actionClips: Record<string, { index: number; data: ArrayBuffer }[]> = {};
   const clipCounts: Record<string, number> = {};
+  let totalWavBytes = 0;
 
   for (let i = 0; i < clipFiles.length; i++) {
     const file = clipFiles[i];
-    const action = String(clipActions[i]);
+    const action = clipActions[i] as string;
 
     if (!(file instanceof File)) {
       return c.json({ detail: `Clip ${i} is not a file` }, 400);
     }
 
-    const data = await file.arrayBuffer();
+    if (totalWavBytes + file.size > MAX_TOTAL_WAV_BYTES) {
+      return c.json({ detail: 'Total WAV size exceeds maximum allowed (40 MB)' }, 413);
+    }
 
-    // Validate WAV header
+    const data = await file.arrayBuffer();
+    totalWavBytes += data.byteLength;
+    if (totalWavBytes > MAX_TOTAL_WAV_BYTES) {
+      return c.json({ detail: 'Total WAV size exceeds maximum allowed (40 MB)' }, 413);
+    }
+
     try {
       validateWav(data);
     } catch (err) {
@@ -89,12 +283,10 @@ voicepackRoutes.post('/build', rateLimit({ bucket: 'build', limit: 10, windowMs:
     actionClips[action].push({ index: actionClips[action].length + 1, data });
   }
 
-  // Build clip counts
   for (const [action, clips] of Object.entries(actionClips)) {
     clipCounts[action] = clips.length;
   }
 
-  // Create WAV file list for ZIP builder
   const wavFiles = Object.entries(actionClips).flatMap(([action, clips]) =>
     clips.map((clip) => ({ action, index: clip.index, data: clip.data })),
   );
@@ -114,6 +306,12 @@ voicepackRoutes.post('/build', rateLimit({ bucket: 'build', limit: 10, windowMs:
   // Build ZIP in memory
   const zipBuffer = await buildVoicePackZip(packName, metadata, wavFiles);
 
+  // Generate claim token + optional creator steam_id binding
+  const claimToken = randomHex(32); // 256-bit random token
+  const claimTokenHash = await sha256Hex(new TextEncoder().encode(claimToken));
+  const currentUser = await getCurrentUser(c);
+  const creatorSteamId = currentUser?.steam_id ?? null;
+
   // Upload to R2 (with a checksum clients can verify after download)
   const sha256 = await sha256Hex(zipBuffer);
   const r2Key = `builds/${buildId}.zip`;
@@ -122,56 +320,79 @@ voicepackRoutes.post('/build', rateLimit({ bucket: 'build', limit: 10, windowMs:
     customMetadata: { sha256 },
   });
 
-  // Store build metadata in D1 (unpublished)
-  await c.env.DB.prepare(
-    `INSERT INTO packs (id, name, author, gender, description, clip_counts, created_at, r2_key, published)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-  )
-    .bind(buildId, name, author, gender, description, JSON.stringify(clipCounts), metadata.created_at, r2Key)
-    .run();
+  // Store build metadata in D1 (unpublished); delete R2 object if D1 insert fails
+  try {
+    await c.env.DB.prepare(
+      `INSERT INTO packs (id, name, author, gender, description, clip_counts, created_at, steam_id, r2_key, published, claim_token_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    )
+      .bind(
+        buildId,
+        name,
+        author,
+        gender,
+        description,
+        JSON.stringify(clipCounts),
+        metadata.created_at,
+        creatorSteamId,
+        r2Key,
+        claimTokenHash,
+      )
+      .run();
+  } catch {
+    await c.env.PACKS_BUCKET.delete(r2Key).catch(() => {});
+    return c.json({ detail: 'Failed to save build metadata' }, 500);
+  }
 
+  c.header('Cache-Control', 'private, no-store');
   return c.json({
     id: buildId,
     packName,
     downloadUrl: `/api/voicepacks/${buildId}/download`,
     tool_version: MEWVOICE_TOOL_VERSION,
     sha256,
+    claimToken,
   });
 });
 
 /** Download a built (unpublished) voice pack ZIP */
-voicepackRoutes.get('/:buildId/download', async (c) => {
-  const buildId = c.req.param('buildId');
-
-  // Restrict to unpublished builds created within the last 7 days.
-  // This prevents indefinite exposure of builds and stops the endpoint
-  // from serving published packs (which have their own download route).
-  const row = await c.env.DB.prepare(
-    `SELECT r2_key FROM packs
-     WHERE id = ? AND published = 0
-       AND created_at > datetime('now', '-7 days')`,
-  ).bind(buildId).first<{ r2_key: string }>();
-  if (!row) {
-    const publishedRow = await c.env.DB.prepare(
-      'SELECT id FROM packs WHERE id = ? AND published = 1',
-    ).bind(buildId).first<{ id: string }>();
-    if (publishedRow) {
-      return c.redirect(`/api/voicepacks/${buildId}/download-published`, 302);
+voicepackRoutes.get(
+  '/:buildId/download',
+  rateLimit({ bucket: 'download-build', limit: 30, windowMs: 60_000 }),
+  async (c) => {
+    const buildId = c.req.param('buildId');
+    if (!SAFE_PACK_ID_RE.test(buildId)) {
+      return c.json({ detail: 'Voice pack not found' }, 404);
     }
-    return c.json({ detail: 'Voice pack not found' }, 404);
-  }
 
-  const obj = await c.env.PACKS_BUCKET.get(row.r2_key);
-  if (!obj) return c.json({ detail: 'Voice pack not found' }, 404);
+    // Restrict to unpublished builds created within the last 7 days.
+    const row = await c.env.DB.prepare(
+      `SELECT r2_key FROM packs
+       WHERE id = ? AND published = 0
+         AND created_at > datetime('now', '-7 days')`,
+    )
+      .bind(buildId)
+      .first<{ r2_key: string }>();
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/zip',
-    'Content-Disposition': `attachment; filename="mewgenics_voicepack_${buildId}.zip"`,
-  };
-  if (obj.customMetadata?.sha256) headers[SHA256_HEADER] = obj.customMetadata.sha256;
+    if (!row) {
+      const publishedRow = await c.env.DB.prepare(
+        'SELECT id FROM packs WHERE id = ? AND published = 1',
+      )
+        .bind(buildId)
+        .first<{ id: string }>();
+      if (publishedRow) {
+        return c.redirect(`/api/voicepacks/${buildId}/download-published`, 302);
+      }
+      return c.json({ detail: 'Voice pack not found' }, 404);
+    }
 
-  return new Response(obj.body, { headers });
-});
+    const res = await servePackZipWithSha256(c, row.r2_key, buildId, {
+      'Cache-Control': 'private, no-store',
+    });
+    if (!res) return c.json({ detail: 'Voice pack not found' }, 404);
+    return res;
+  },
+);
 
 /** Publish a built voice pack to the community library */
 voicepackRoutes.post('/:buildId/publish', rateLimit({ bucket: 'publish', limit: 10, windowMs: 10 * 60_000 }), async (c) => {
@@ -183,11 +404,53 @@ voicepackRoutes.post('/:buildId/publish', rateLimit({ bucket: 'publish', limit: 
   }
 
   const buildId = c.req.param('buildId');
+  if (!SAFE_PACK_ID_RE.test(buildId)) {
+    return c.json({ detail: 'Build not found' }, 404);
+  }
 
-  const row = await c.env.DB.prepare('SELECT r2_key FROM packs WHERE id = ? AND published = 0').bind(buildId).first<{ r2_key: string }>();
+  const row = await c.env.DB.prepare(
+    `SELECT r2_key, steam_id, claim_token_hash
+     FROM packs
+     WHERE id = ? AND published = 0 AND created_at > datetime('now', '-7 days')`,
+  )
+    .bind(buildId)
+    .first<{ r2_key: string; steam_id: string | null; claim_token_hash: string | null }>();
   if (!row) return c.json({ detail: 'Build not found' }, 404);
 
-  // Copy from builds/ to library/ in R2 by streaming the body (no full-ZIP buffering in Worker memory)
+  // Extract claimToken from X-Build-Token header or JSON body { claimToken }
+  let providedToken = c.req.header('X-Build-Token')?.trim() || '';
+  if (!providedToken) {
+    const ct = c.req.header('Content-Type') || '';
+    if (ct.toLowerCase().startsWith('application/json')) {
+      try {
+        const parsed = await c.req.json<unknown>();
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const maybeToken = (parsed as Record<string, unknown>).claimToken;
+          if (typeof maybeToken === 'string') {
+            providedToken = maybeToken.trim();
+          }
+        }
+      } catch {
+        // Ignore malformed/empty JSON body; ownership check below will fail closed if unauthorized
+      }
+    }
+  }
+
+  let authorized = false;
+  if (row.claim_token_hash && providedToken) {
+    const providedHash = await sha256Hex(new TextEncoder().encode(providedToken));
+    if (timingSafeEqual(providedHash, row.claim_token_hash)) {
+      authorized = true;
+    }
+  }
+  if (!authorized && row.steam_id !== null && row.steam_id === user.steam_id) {
+    authorized = true;
+  }
+  if (!authorized) {
+    return c.json({ detail: 'Not authorized to publish this build' }, 403);
+  }
+
+  // Copy from builds/ to library/ in R2 by streaming the body
   const buildObj = await c.env.PACKS_BUCKET.get(row.r2_key);
   if (!buildObj) return c.json({ detail: 'Build not found in storage' }, 404);
 
@@ -197,12 +460,18 @@ voicepackRoutes.post('/:buildId/publish', rateLimit({ bucket: 'publish', limit: 
     customMetadata: buildObj.customMetadata,
   });
 
-  // Update D1: mark as published, set ownership and initial score
-  await c.env.DB.prepare(
-    `UPDATE packs SET published = 1, score = 1, r2_key = ?, steam_id = ?, steam_name = ?, steam_avatar = ? WHERE id = ?`,
+  // Atomically guard publish transition so concurrent publishes cannot double-publish
+  const updateResult = await c.env.DB.prepare(
+    `UPDATE packs
+     SET published = 1, score = 1, r2_key = ?, steam_id = ?, steam_name = ?, steam_avatar = ?, claim_token_hash = NULL
+     WHERE id = ? AND published = 0`,
   )
     .bind(libraryKey, user.steam_id, user.persona_name, user.avatar_url, buildId)
     .run();
+
+  if ((updateResult.meta?.changes ?? 1) !== 1) {
+    return c.json({ detail: 'Build has already been published' }, 409);
+  }
 
   // Delete original build from R2 to save space
   await c.env.PACKS_BUCKET.delete(row.r2_key);
@@ -224,36 +493,53 @@ voicepackRoutes.post('/:buildId/publish', rateLimit({ bucket: 'publish', limit: 
 });
 
 /** List published voice packs with filtering, sorting, and pagination */
-voicepackRoutes.get('/', async (c) => {
+voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_000 }), async (c) => {
   const user = await getCurrentUser(c);
 
-  // Check cache for anonymous requests
-  const cache = caches.default;
-  const cacheKey = new Request(c.req.url, c.req.raw);
-  if (!user) {
-    const cached = await cache.match(cacheKey);
-    if (cached) return cached;
-  }
-
-  const offset = Math.max(0, parseInt(c.req.query('offset') || '0') || 0);
-  const limit = Math.min(100, Math.max(1, parseInt(c.req.query('limit') || '20') || 20));
+  const offset = Math.max(0, parseInt(c.req.query('offset') || '0', 10) || 0);
+  const limit = Math.min(100, Math.max(1, parseInt(c.req.query('limit') || '20', 10) || 20));
   const sortRaw = c.req.query('sort') || 'newest';
   const sort = sortRaw === 'top' ? 'top' : 'newest';
-  const cursor = decodePackCursor(c.req.query('cursor'), sort);
+  const cursorRaw = c.req.query('cursor');
+  const cursor = decodePackCursor(cursorRaw, sort);
   const q = (c.req.query('q') || '').slice(0, 100);
   const genderRaw = c.req.query('gender') || 'all';
   const gender = ['male', 'female', 'all'].includes(genderRaw) ? genderRaw : 'all';
-  const minScore = parseInt(c.req.query('minScore') || '0') || 0;
+  const minScore = parseInt(c.req.query('minScore') || '0', 10) || 0;
   const hasRecommended = c.req.query('hasRecommended') === 'true';
   const authorFilter = c.req.query('author') || '';
+
+  const cacheTtl = parseCacheTtlSeconds(c.env.CACHE_TTL_SECONDS, 60);
+  const cache = caches.default;
+
+  // Build canonical normalized cache key with allowlisted parameters only
+  const reqUrl = new URL(c.req.url);
+  const normalizedUrl = new URL(reqUrl.pathname, reqUrl.origin);
+  normalizedUrl.searchParams.set('offset', String(offset));
+  normalizedUrl.searchParams.set('limit', String(limit));
+  normalizedUrl.searchParams.set('sort', sort);
+  if (cursor && cursorRaw) normalizedUrl.searchParams.set('cursor', cursorRaw);
+  if (q) normalizedUrl.searchParams.set('q', q);
+  normalizedUrl.searchParams.set('gender', gender);
+  normalizedUrl.searchParams.set('minScore', String(minScore));
+  if (hasRecommended) normalizedUrl.searchParams.set('hasRecommended', 'true');
+  if (authorFilter) normalizedUrl.searchParams.set('author', authorFilter);
+  const cacheKey = new Request(normalizedUrl.toString(), { method: 'GET' });
+
+  if (!user && cacheTtl > 0) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return mutableFromCached(cached);
+  }
 
   // Build dynamic WHERE clause
   const conditions: string[] = ['p.published = 1'];
   const params: (string | number)[] = [];
 
   if (q) {
-    const pattern = `%${q}%`;
-    conditions.push('(p.name LIKE ? OR p.description LIKE ? OR p.steam_name LIKE ? OR p.author LIKE ?)');
+    const pattern = `%${escapeLikePattern(q)}%`;
+    conditions.push(
+      "(p.name LIKE ? ESCAPE '\\' OR p.description LIKE ? ESCAPE '\\' OR p.steam_name LIKE ? ESCAPE '\\' OR p.author LIKE ? ESCAPE '\\')",
+    );
     params.push(pattern, pattern, pattern, pattern);
   }
 
@@ -281,8 +567,7 @@ voicepackRoutes.get('/', async (c) => {
     .first<{ total: number }>();
   const total = countResult?.total || 0;
 
-  // Keyset pagination: when a valid cursor is supplied, seek past the last row of the previous page
-  // instead of scanning OFFSET rows. Falls back to OFFSET when no/invalid cursor (backward compatible).
+  // Keyset pagination
   const pageParams = [...params];
   let pageWhere = whereClause;
   if (cursor) {
@@ -295,7 +580,6 @@ voicepackRoutes.get('/', async (c) => {
     }
   }
 
-  // Fetch limit + 1 rows to detect whether another page exists
   const steamId = user?.steam_id || '';
   const query = `
     SELECT p.*, v.vote as user_vote
@@ -327,7 +611,6 @@ voicepackRoutes.get('/', async (c) => {
 
   let packs = pageRows.map(packRowToMeta);
 
-  // Client-side filter for hasRecommended (uses JSON clip_counts)
   if (hasRecommended) {
     packs = packs.filter((p) =>
       Object.entries(RECOMMENDED_CLIPS).every(
@@ -349,11 +632,11 @@ voicepackRoutes.get('/', async (c) => {
     nextCursor,
   });
 
-  // Cache anonymous responses; TTL is configurable via CACHE_TTL_SECONDS env var (default 60 s).
-  const cacheTtl = Math.max(0, parseInt(c.env.CACHE_TTL_SECONDS || '60', 10) || 60);
-  if (!user) {
+  if (!user && cacheTtl > 0) {
     response.headers.set('Cache-Control', `public, max-age=${cacheTtl}`);
-    c.executionCtx.waitUntil(cache.put(cacheKey, response.clone()));
+    c.executionCtx.waitUntil(cache.put(cacheKey, cloneForCache(response)));
+  } else if (!user) {
+    response.headers.set('Cache-Control', 'no-store');
   } else {
     response.headers.set('Cache-Control', 'private, no-cache');
   }
@@ -370,37 +653,56 @@ voicepackRoutes.post('/:packId/vote', rateLimit({ bucket: 'vote', limit: 60, win
     return c.json({ detail: 'Login required' }, 401);
   }
 
-  const packId = c.req.param('packId');
-  const body = await c.req.json<{ vote: number }>();
-  const vote = body.vote;
+  const contentType = c.req.header('Content-Type') || '';
+  if (!contentType.toLowerCase().startsWith('application/json')) {
+    return c.json({ detail: 'Content-Type must be application/json' }, 415);
+  }
 
-  if (![1, -1, 0].includes(vote)) {
+  let rawBody: unknown;
+  try {
+    rawBody = await c.req.json();
+  } catch {
+    return c.json({ detail: 'Invalid JSON body' }, 400);
+  }
+
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return c.json({ detail: 'Request body must be a JSON object' }, 400);
+  }
+
+  const vote = (rawBody as Record<string, unknown>).vote;
+  if (vote !== 1 && vote !== -1 && vote !== 0) {
     return c.json({ detail: 'Vote must be 1, -1, or 0' }, 400);
   }
 
-  // Check pack exists
-  const pack = await c.env.DB.prepare('SELECT id FROM packs WHERE id = ? AND published = 1').bind(packId).first();
-  if (!pack) return c.json({ detail: 'Voice pack not found' }, 404);
-
-  if (vote === 0) {
-    // Remove vote
-    await c.env.DB.prepare('DELETE FROM votes WHERE pack_id = ? AND steam_id = ?')
-      .bind(packId, user.steam_id)
-      .run();
-  } else {
-    // Upsert vote
-    await c.env.DB.prepare('INSERT OR REPLACE INTO votes (pack_id, steam_id, vote) VALUES (?, ?, ?)')
-      .bind(packId, user.steam_id, vote)
-      .run();
+  const packId = c.req.param('packId');
+  if (!SAFE_PACK_ID_RE.test(packId)) {
+    return c.json({ detail: 'Voice pack not found' }, 404);
   }
 
-  // Recalculate score
-  const scoreResult = await c.env.DB.prepare('SELECT COALESCE(SUM(vote), 0) as score FROM votes WHERE pack_id = ?')
+  const pack = await c.env.DB.prepare('SELECT id FROM packs WHERE id = ? AND published = 1')
     .bind(packId)
-    .first<{ score: number }>();
-  const newScore = scoreResult?.score || 0;
+    .first();
+  if (!pack) return c.json({ detail: 'Voice pack not found' }, 404);
 
-  await c.env.DB.prepare('UPDATE packs SET score = ? WHERE id = ?').bind(newScore, packId).run();
+  // Atomically update vote and recalculate packs.score in a single D1 batch transaction
+  const voteStmt =
+    vote === 0
+      ? c.env.DB.prepare('DELETE FROM votes WHERE pack_id = ? AND steam_id = ?').bind(packId, user.steam_id)
+      : c.env.DB.prepare('INSERT OR REPLACE INTO votes (pack_id, steam_id, vote) VALUES (?, ?, ?)').bind(
+          packId,
+          user.steam_id,
+          vote,
+        );
+
+  const updateScoreStmt = c.env.DB.prepare(
+    'UPDATE packs SET score = (SELECT COALESCE(SUM(vote), 0) FROM votes WHERE pack_id = ?) WHERE id = ?',
+  ).bind(packId, packId);
+
+  const readScoreStmt = c.env.DB.prepare('SELECT score FROM packs WHERE id = ?').bind(packId);
+
+  const batchResults = await c.env.DB.batch([voteStmt, updateScoreStmt, readScoreStmt]);
+  const scoreRows = (batchResults[2]?.results ?? []) as Array<{ score: number }>;
+  const newScore = scoreRows[0]?.score ?? 0;
 
   return c.json({ score: newScore, userVote: vote });
 });
@@ -408,64 +710,95 @@ voicepackRoutes.post('/:packId/vote', rateLimit({ bucket: 'vote', limit: 60, win
 /** Preview a random WAV clip from a published pack */
 voicepackRoutes.get('/:packId/preview', rateLimit({ bucket: 'preview', limit: 120, windowMs: 60_000 }), async (c) => {
   const packId = c.req.param('packId');
-  const actionFilter = c.req.query('action') || '';
+  if (!SAFE_PACK_ID_RE.test(packId)) {
+    return c.json({ detail: 'Not found' }, 404);
+  }
 
-  // Check cache
+  const rawAction = c.req.query('action') || '';
+  let validatedAction: string | undefined;
+  if (rawAction) {
+    validatedAction = VALID_ACTION_CANONICAL.get(rawAction.toLowerCase());
+    if (!validatedAction) {
+      return c.json({ detail: 'Invalid action' }, 400);
+    }
+  }
+
+  // Normalize cache key: origin + pathname + validated action only (ignores _t and unknown params)
+  const reqUrl = new URL(c.req.url);
+  const cacheUrl = new URL(reqUrl.pathname, reqUrl.origin);
+  if (validatedAction) {
+    cacheUrl.searchParams.set('action', validatedAction);
+  }
+  const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
+
   const cache = caches.default;
-  const cached = await cache.match(c.req.raw);
-  if (cached) return cached;
+  const cached = await cache.match(cacheKey);
+  if (cached) return mutableFromCached(cached);
 
-  const row = await c.env.DB.prepare('SELECT r2_key FROM packs WHERE id = ? AND published = 1').bind(packId).first<{ r2_key: string }>();
+  const row = await c.env.DB.prepare('SELECT r2_key FROM packs WHERE id = ? AND published = 1')
+    .bind(packId)
+    .first<{ r2_key: string }>();
   if (!row) return c.json({ detail: 'Not found' }, 404);
 
   const obj = await c.env.PACKS_BUCKET.get(row.r2_key);
   if (!obj) return c.json({ detail: 'Not found' }, 404);
 
-  const zipData = await obj.arrayBuffer();
-  const wavFiles = await listWavFiles(zipData, actionFilter || undefined);
-
-  if (wavFiles.length === 0) {
-    return c.json({ detail: 'No clips found' }, 404);
+  if (typeof obj.size === 'number' && obj.size > MAX_PACK_ZIP_BYTES) {
+    return c.json({ detail: 'Pack exceeds maximum allowed size' }, 422);
   }
 
-  const chosen = wavFiles[Math.floor(Math.random() * wavFiles.length)];
-  const wavData = await extractFile(zipData, chosen);
+  const zipBytes = await readStreamWithLimit(obj.body, MAX_PACK_ZIP_BYTES);
+  if (!zipBytes) {
+    return c.json({ detail: 'Pack exceeds maximum allowed size' }, 422);
+  }
+
+  let wavData: ArrayBuffer | null;
+  try {
+    wavData = await extractRandomPreviewWav(zipBytes.buffer, validatedAction);
+  } catch {
+    return c.json({ detail: 'Unable to extract preview clip' }, 422);
+  }
+
+  if (!wavData) {
+    return c.json({ detail: 'No clips found' }, 404);
+  }
 
   const response = new Response(wavData, {
     headers: {
       'Content-Type': 'audio/wav',
-      'Cache-Control': 'public, max-age=3600', // Cache previews for 1 hour
+      'Cache-Control': 'public, max-age=3600',
     },
   });
 
-  c.executionCtx.waitUntil(cache.put(c.req.raw, response.clone()));
+  c.executionCtx.waitUntil(cache.put(cacheKey, cloneForCache(response)));
   return response;
 });
 
 /** Download a published voice pack ZIP */
-voicepackRoutes.get('/:packId/download-published', async (c) => {
-  const packId = c.req.param('packId');
+voicepackRoutes.get(
+  '/:packId/download-published',
+  rateLimit({ bucket: 'download-published', limit: 60, windowMs: 60_000 }),
+  async (c) => {
+    const packId = c.req.param('packId');
+    if (!SAFE_PACK_ID_RE.test(packId)) {
+      return c.json({ detail: 'Not found' }, 404);
+    }
 
-  const row = await c.env.DB.prepare('SELECT r2_key FROM packs WHERE id = ? AND published = 1').bind(packId).first<{ r2_key: string }>();
-  if (!row) return c.json({ detail: 'Not found' }, 404);
+    const row = await c.env.DB.prepare('SELECT r2_key FROM packs WHERE id = ? AND published = 1')
+      .bind(packId)
+      .first<{ r2_key: string }>();
+    if (!row) return c.json({ detail: 'Not found' }, 404);
 
-  // Increment download counter
-  await c.env.DB.prepare('UPDATE packs SET downloads = downloads + 1 WHERE id = ?').bind(packId).run();
+    const res = await servePackZipWithSha256(c, row.r2_key, packId);
+    if (!res) return c.json({ detail: 'Not found' }, 404);
 
-  const obj = await c.env.PACKS_BUCKET.get(row.r2_key);
-  if (!obj) return c.json({ detail: 'Not found' }, 404);
-
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/zip',
-    'Content-Disposition': `attachment; filename="mewgenics_voicepack_${packId}.zip"`,
-  };
-  if (obj.customMetadata?.sha256) headers[SHA256_HEADER] = obj.customMetadata.sha256;
-
-  return new Response(obj.body, { headers });
-});
+    await c.env.DB.prepare('UPDATE packs SET downloads = downloads + 1 WHERE id = ?').bind(packId).run();
+    return res;
+  },
+);
 
 /** Delete a published voice pack (owner only) */
-voicepackRoutes.delete('/:packId', async (c) => {
+voicepackRoutes.delete('/:packId', rateLimit({ bucket: 'delete', limit: 30, windowMs: 60_000 }), async (c) => {
   let user;
   try {
     user = await requireUser(c);
@@ -474,6 +807,9 @@ voicepackRoutes.delete('/:packId', async (c) => {
   }
 
   const packId = c.req.param('packId');
+  if (!SAFE_PACK_ID_RE.test(packId)) {
+    return c.json({ detail: 'Voice pack not found' }, 404);
+  }
 
   const row = await c.env.DB.prepare('SELECT steam_id, r2_key FROM packs WHERE id = ? AND published = 1')
     .bind(packId)
@@ -489,6 +825,24 @@ voicepackRoutes.delete('/:packId', async (c) => {
 
   // Delete from R2
   await c.env.PACKS_BUCKET.delete(row.r2_key);
+
+  // Evict all normalized preview cache keys for this pack
+  const cache = caches.default;
+  if (cache && typeof cache.delete === 'function') {
+    const origin = new URL(c.req.url).origin;
+    const previewBase = `${origin}/api/voicepacks/${packId}/preview`;
+    const previewUrls = [
+      previewBase,
+      ...VALID_ACTIONS.map((action) => `${previewBase}?action=${action}`),
+    ];
+    c.executionCtx.waitUntil(
+      Promise.all(
+        previewUrls.map((url) =>
+          cache.delete(new Request(url, { method: 'GET' })).catch(() => false),
+        ),
+      ),
+    );
+  }
 
   return c.json({ ok: true, id: packId });
 });

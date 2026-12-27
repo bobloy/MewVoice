@@ -14,6 +14,12 @@ export const MEWVOICE_TOOL_VERSION = '0.4.0';
 /** Matches the 50 MB upload cap on POST /api/voicepacks/build to keep Worker memory bounded. */
 export const MAX_PACK_ZIP_BYTES = 50 * 1024 * 1024;
 
+/** Maximum number of entries allowed when inspecting a ZIP archive. */
+export const MAX_ZIP_ENTRIES = 500;
+
+/** Maximum uncompressed size allowed for a single preview WAV clip (2 MiB). */
+export const MAX_PREVIEW_WAV_BYTES = 2 * 1024 * 1024;
+
 export interface BuildMetadata {
   name: string;
   author: string;
@@ -24,6 +30,64 @@ export interface BuildMetadata {
   clip_counts: Record<string, number>;
   created_at: string;
   tool_version: string;
+}
+
+interface InternalJSZipObject extends JSZip.JSZipObject {
+  _data?: {
+    uncompressedSize?: number;
+  };
+  internalStream(type: 'uint8array'): JSZip.JSZipStreamHelper<Uint8Array>;
+}
+
+/**
+ * Stream-decompress a single ZIP entry while enforcing a strict uncompressed byte cap.
+ */
+async function extractEntryBounded(file: JSZip.JSZipObject, maxBytes: number): Promise<ArrayBuffer> {
+  const internal = file as InternalJSZipObject;
+  const declaredSize = internal._data?.uncompressedSize;
+  if (typeof declaredSize === 'number' && declaredSize > maxBytes) {
+    throw new Error(`ZIP entry exceeds maximum allowed uncompressed size (${maxBytes} bytes)`);
+  }
+
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const stream = internal.internalStream('uint8array');
+    stream
+      .on('data', (chunk) => {
+        if (settled) return;
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          settled = true;
+          stream.pause();
+          chunks.length = 0;
+          reject(new Error(`ZIP entry exceeds maximum allowed uncompressed size (${maxBytes} bytes)`));
+          return;
+        }
+        chunks.push(chunk);
+      })
+      .on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        chunks.length = 0;
+        reject(err);
+      })
+      .on('end', () => {
+        if (settled) return;
+        settled = true;
+        const out = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        chunks.length = 0;
+        resolve(out.buffer);
+      })
+      .resume();
+  });
 }
 
 /**
@@ -71,6 +135,40 @@ export async function buildVoicePackZip(
 }
 
 /**
+ * Parse a ZIP archive ONCE, validate entry count, pick a random matching WAV,
+ * and decompress it with a strict uncompressed byte cap.
+ */
+export async function extractRandomPreviewWav(
+  zipData: ArrayBuffer,
+  actionFilter?: string,
+): Promise<ArrayBuffer | null> {
+  if (zipData.byteLength > MAX_PACK_ZIP_BYTES) {
+    throw new Error('ZIP exceeds maximum allowed size');
+  }
+  const zip = await JSZip.loadAsync(zipData);
+  const entries = Object.values(zip.files);
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP exceeds maximum allowed entry count (${MAX_ZIP_ENTRIES})`);
+  }
+
+  const normalizedFilter = actionFilter ? actionFilter.toLowerCase() : '';
+  const candidates: JSZip.JSZipObject[] = [];
+  for (const file of entries) {
+    if (file.dir) continue;
+    if (!file.name.endsWith('.wav')) continue;
+    if (normalizedFilter) {
+      const fileName = file.name.split('/').pop() || '';
+      if (!fileName.startsWith(normalizedFilter)) continue;
+    }
+    candidates.push(file);
+  }
+
+  if (candidates.length === 0) return null;
+  const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+  return extractEntryBounded(chosen, MAX_PREVIEW_WAV_BYTES);
+}
+
+/**
  * List WAV files in a ZIP, optionally filtered by action prefix.
  */
 export async function listWavFiles(zipData: ArrayBuffer, actionFilter?: string): Promise<string[]> {
@@ -78,30 +176,37 @@ export async function listWavFiles(zipData: ArrayBuffer, actionFilter?: string):
     throw new Error('ZIP exceeds maximum allowed size');
   }
   const zip = await JSZip.loadAsync(zipData);
-  const wavFiles: string[] = [];
+  const entries = Object.values(zip.files);
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP exceeds maximum allowed entry count (${MAX_ZIP_ENTRIES})`);
+  }
 
-  zip.forEach((relativePath, file) => {
-    if (file.dir) return;
-    if (!relativePath.endsWith('.wav')) return;
+  const wavFiles: string[] = [];
+  for (const file of entries) {
+    if (file.dir) continue;
+    if (!file.name.endsWith('.wav')) continue;
     if (actionFilter) {
-      const fileName = relativePath.split('/').pop() || '';
-      if (!fileName.startsWith(actionFilter.toLowerCase())) return;
+      const fileName = file.name.split('/').pop() || '';
+      if (!fileName.startsWith(actionFilter.toLowerCase())) continue;
     }
-    wavFiles.push(relativePath);
-  });
+    wavFiles.push(file.name);
+  }
 
   return wavFiles;
 }
 
 /**
- * Extract a single file from a ZIP (bounded by MAX_PACK_ZIP_BYTES).
+ * Extract a single file from a ZIP (bounded by MAX_PACK_ZIP_BYTES and MAX_ZIP_ENTRIES).
  */
 export async function extractFile(zipData: ArrayBuffer, filePath: string): Promise<ArrayBuffer> {
   if (zipData.byteLength > MAX_PACK_ZIP_BYTES) {
     throw new Error('ZIP exceeds maximum allowed size');
   }
   const zip = await JSZip.loadAsync(zipData);
+  if (Object.keys(zip.files).length > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP exceeds maximum allowed entry count (${MAX_ZIP_ENTRIES})`);
+  }
   const file = zip.file(filePath);
   if (!file) throw new Error(`File not found in ZIP: ${filePath}`);
-  return file.async('arraybuffer');
+  return extractEntryBounded(file, MAX_PACK_ZIP_BYTES);
 }

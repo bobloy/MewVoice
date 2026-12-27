@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS packs (
   steam_name TEXT,
   steam_avatar TEXT,
   r2_key TEXT NOT NULL,
-  published INTEGER NOT NULL DEFAULT 0
+  published INTEGER NOT NULL DEFAULT 0,
+  claim_token_hash TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_packs_created_at ON packs(created_at);
@@ -31,3 +32,10 @@ CREATE TABLE IF NOT EXISTS votes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_votes_pack_id ON votes(pack_id);
+
+CREATE TABLE IF NOT EXISTS openid_nonces (
+  nonce TEXT PRIMARY KEY,
+  expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_openid_nonces_expires_at ON openid_nonces(expires_at);

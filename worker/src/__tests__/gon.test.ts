@@ -27,4 +27,24 @@ describe('generateVoiceGon', () => {
     const gon = generateVoiceGon('empty', 'voices/empty', {}, false);
     expect(gon).toContain('SoundEffectGroups {\n}');
   });
+
+  it('rejects invalid setName, folder, and filenames to prevent GON injection', () => {
+    expect(() => generateVoiceGon('bad\n#include evil', 'voices/ok', {})).toThrow(/setName/i);
+    expect(() => generateVoiceGon('bad name', 'voices/ok', {})).toThrow(/setName/i);
+    expect(() => generateVoiceGon('a'.repeat(65), 'voices/ok', {})).toThrow(/setName/i);
+
+    expect(() => generateVoiceGon('ok', 'voices/bad"quote', {})).toThrow(/folder/i);
+    expect(() => generateVoiceGon('ok', '../escape', {})).toThrow(/folder/i);
+    expect(() => generateVoiceGon('ok', '/leading/slash', {})).toThrow(/folder/i);
+
+    expect(() =>
+      generateVoiceGon('ok', 'voices/ok', { Normal: ['normal1.wav] }\n#include evil'] }),
+    ).toThrow(/filename/i);
+    expect(() =>
+      generateVoiceGon('ok', 'voices/ok', { Normal: ['../evil.wav'] }),
+    ).toThrow(/filename/i);
+    expect(() =>
+      generateVoiceGon('ok', 'voices/ok', { Normal: ['script.exe'] }),
+    ).toThrow(/filename/i);
+  });
 });
