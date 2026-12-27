@@ -173,16 +173,27 @@ export async function listCommunityPacks(
   return response.json();
 }
 
+const REMOTE_PACK_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+function assertValidPackId(packId: string): string {
+  if (!REMOTE_PACK_ID_PATTERN.test(packId)) {
+    throw new Error(`Invalid pack ID: "${packId}"`);
+  }
+  return packId;
+}
+
 export function getCommunityPreviewUrl(packId: string): string {
+  const validPackId = assertValidPackId(packId);
   const apiBase = isTauri() ? REMOTE_API_BASE : WEB_API_BASE;
-  return `${apiBase}/voicepacks/${packId}/preview`;
+  return `${apiBase}/voicepacks/${encodeURIComponent(validPackId)}/preview`;
 }
 
 export async function installPublishedPack(packId: string, modRoot: string): Promise<InstalledVoicePack> {
+  const validPackId = assertValidPackId(packId);
   if (!isTauri()) {
     throw new Error('Published pack installation requires the desktop app');
   }
-  const json = await tauriInvoke<string>('download_and_install_pack', { packId, modRoot });
+  const json = await tauriInvoke<string>('download_and_install_pack', { packId: validPackId, modRoot });
   return JSON.parse(json);
 }
 

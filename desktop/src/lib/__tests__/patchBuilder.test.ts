@@ -34,8 +34,27 @@ describe('patchBuilder', () => {
     expect(out).toBe('voice_sets.append {\n    male1 0\n    male2 0\n    alpha 3\n    zeta 2\n}\n');
   });
 
-  it('rejects pack IDs with invalid GON characters', () => {
-    expect(() => buildVoicePatch([pack({ id: 'bad id' })])).toThrow(/invalid in GON/i);
+  it('rejects pack IDs with invalid GON characters or length', () => {
+    for (const badId of ['bad id', 'bad{id}', 'bad\nid', 'bad.id', '', 'a'.repeat(65)]) {
+      expect(() => buildVoicePatch([pack({ id: badId })])).toThrow(/invalid in GON/i);
+    }
+    expect(buildVoicePatch([pack({ id: 'a'.repeat(64), frequency: 0 })])).toContain('a'.repeat(64));
+  });
+
+  it('rejects invalid mutedBasePacks IDs to prevent GON injection', () => {
+    for (const badMuted of ['male1 0\n}\nevil {', 'bad id', 'male.1', '', 'm'.repeat(65)]) {
+      expect(() => buildVoicePatch([], [badMuted])).toThrow(/invalid in GON/i);
+    }
+  });
+
+  it('rejects non-integer, negative, non-finite, or out-of-range frequencies', () => {
+    for (const badFreq of [-1, 1.5, NaN, Infinity, -Infinity, 10000]) {
+      expect(() => buildVoicePatch([pack({ id: 'cat_a', frequency: badFreq })])).toThrow(
+        /invalid frequency/i,
+      );
+    }
+    expect(buildVoicePatch([pack({ id: 'cat_a', frequency: 0 })])).toContain('cat_a 0');
+    expect(buildVoicePatch([pack({ id: 'cat_a', frequency: 9999 })])).toContain('cat_a 9999');
   });
 
   it('computes spawn distribution percentages', () => {
@@ -60,6 +79,17 @@ describe('patchBuilder', () => {
     expect(merged).toContain('cat_a 1');
     expect(merged).not.toContain('old 1');
     expect(merged).toContain('// trailing note\n');
+  });
+
+  it('mergeVoicePatch anchors markers to full lines and rejects markers in managed content', () => {
+    const managed = 'voice_sets.append {\n    cat_a 1\n}\n';
+    expect(() => mergeVoicePatch(null, `${MANAGED_BEGIN}\n${managed}`)).toThrow(/marker/i);
+    expect(() => mergeVoicePatch(null, `${managed}\n${MANAGED_END}`)).toThrow(/marker/i);
+
+    const inlineComment = `// note mentioning ${MANAGED_BEGIN} and ${MANAGED_END}\ncustom_key 1\n`;
+    const merged = mergeVoicePatch(inlineComment, managed);
+    expect(merged).toContain(inlineComment.trimEnd());
+    expect(merged).toContain(`${MANAGED_BEGIN}\nvoice_sets.append {\n    cat_a 1\n}\n${MANAGED_END}\n`);
   });
 
   it('mergeVoicePatch upgrades legacy unmarked patch and preserves unrelated content', () => {

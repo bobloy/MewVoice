@@ -6,7 +6,6 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
@@ -21,7 +20,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::state::load_state,
             commands::state::save_state,
-            commands::paths::pick_folder,
             commands::paths::validate_mod_path,
             commands::paths::detect_mod_paths,
             commands::catgen::write_voice_patch,

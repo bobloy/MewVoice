@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { AppState, InstalledVoicePack } from '@/types/manager';
-import { createDefaultState, migrateAppState } from '@/types/manager';
+import { createDefaultState, migrateAppState, sanitizeFrequency } from '@/types/manager';
 import type { VoiceProfile } from '@/types/manager';
 import { buildVoicePatch, mergeVoicePatch, hashPatchContent } from '@/lib/patchBuilder';
 import * as cmd from '@/lib/commands';
@@ -41,10 +41,23 @@ export function useAppState() {
   // Recompute dirty state when packs or muted base packs change
   useEffect(() => {
     if (loading) return;
-    const patch = buildVoicePatch(state.packs, state.mutedBasePacks);
-    hashPatchContent(patch).then((hash) => {
-      setPatchDirty(hash !== state.lastPatchHash);
-    });
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => buildVoicePatch(state.packs, state.mutedBasePacks))
+      .then((patch) => hashPatchContent(patch))
+      .then((hash) => {
+        if (!cancelled) {
+          setPatchDirty(hash !== state.lastPatchHash);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [state.packs, state.mutedBasePacks, state.lastPatchHash, loading]);
 
   const setModRoot = useCallback((path: string | null) => {
@@ -79,10 +92,11 @@ export function useAppState() {
   }, []);
 
   const setFrequency = useCallback((packId: string, frequency: number) => {
+    const cleanFreq = sanitizeFrequency(frequency, 0);
     setState((s) => ({
       ...s,
       packs: s.packs.map((p) =>
-        p.id === packId ? { ...p, frequency: Math.max(0, frequency) } : p,
+        p.id === packId ? { ...p, frequency: cleanFreq } : p,
       ),
     }));
   }, []);
@@ -124,15 +138,17 @@ export function useAppState() {
       const enabledSet = new Set(profile.enabledPackIds);
       return {
         ...s,
-        packs: s.packs.map((p) =>
-          p.isBasePack
-            ? p
-            : {
-                ...p,
-                isEnabled: enabledSet.has(p.id),
-                frequency: profile.frequencies[p.id] ?? p.frequency,
-              },
-        ),
+        packs: s.packs.map((p) => {
+          if (p.isBasePack) return p;
+          const nextFrequency = Object.hasOwn(profile.frequencies, p.id)
+            ? sanitizeFrequency(profile.frequencies[p.id], p.frequency)
+            : p.frequency;
+          return {
+            ...p,
+            isEnabled: enabledSet.has(p.id),
+            frequency: nextFrequency,
+          };
+        }),
         mutedBasePacks: [...profile.mutedBasePacks],
         activeProfileId: profile.id,
       };

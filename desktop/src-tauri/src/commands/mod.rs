@@ -3,4 +3,5 @@ pub mod install;
 pub mod paths;
 pub mod remote;
 pub mod scan;
+pub mod security;
 pub mod state;

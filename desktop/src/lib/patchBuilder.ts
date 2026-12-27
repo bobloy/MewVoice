@@ -1,4 +1,5 @@
 import type { InstalledVoicePack } from '@/types/manager';
+import { MAX_VOICE_FREQUENCY, SAFE_VOICE_ID_PATTERN } from '@/types/manager';
 import { resolveVoiceConfig } from '@/lib/resolver';
 
 export const MANAGED_BEGIN = '// BEGIN MEWVOICE MANAGED';
@@ -20,11 +21,28 @@ export function buildVoicePatch(
     return 'voice_sets.append {\n}\n';
   }
 
-  // GON format requires identifiers to be plain alphanumeric tokens (no whitespace, braces, or quotes).
-  const GON_INVALID = /[\s"'{}[\]]/;
+  for (const id of resolvedMuted) {
+    if (!SAFE_VOICE_ID_PATTERN.test(id)) {
+      throw new Error(
+        `Muted base pack ID "${id}" is invalid in GON format (must match ^[A-Za-z0-9_-]{1,64}$).`,
+      );
+    }
+  }
+
   for (const p of enabledPacks) {
-    if (GON_INVALID.test(p.id)) {
-      throw new Error(`Pack ID "${p.id}" contains characters that are invalid in GON format (no spaces, quotes, or brackets allowed).`);
+    if (!SAFE_VOICE_ID_PATTERN.test(p.id)) {
+      throw new Error(
+        `Pack ID "${p.id}" is invalid in GON format (must match ^[A-Za-z0-9_-]{1,64}$).`,
+      );
+    }
+    if (
+      !Number.isInteger(p.frequency) ||
+      p.frequency < 0 ||
+      p.frequency > MAX_VOICE_FREQUENCY
+    ) {
+      throw new Error(
+        `Pack "${p.id}" has invalid frequency "${String(p.frequency)}" (expected an integer between 0 and ${MAX_VOICE_FREQUENCY}).`,
+      );
     }
   }
 
@@ -49,7 +67,15 @@ export function mergeVoicePatch(
   existingContent: string | null | undefined,
   managedPatch: string,
 ): string {
-  const trimmedBody = managedPatch.trimEnd();
+  const normalizedManaged = managedPatch.replace(/\r\n/g, '\n');
+  if (
+    normalizedManaged.includes(MANAGED_BEGIN) ||
+    normalizedManaged.includes(MANAGED_END)
+  ) {
+    throw new Error('Managed patch content must not contain MewVoice marker lines.');
+  }
+
+  const trimmedBody = normalizedManaged.trimEnd();
   const wrapped = `${MANAGED_BEGIN}\n${trimmedBody}\n${MANAGED_END}\n`;
 
   if (!existingContent || !existingContent.trim()) {
@@ -57,13 +83,16 @@ export function mergeVoicePatch(
   }
 
   const normalized = existingContent.replace(/\r\n/g, '\n');
-  const beginIdx = normalized.indexOf(MANAGED_BEGIN);
-  const endIdx = normalized.indexOf(MANAGED_END);
+  const lines = normalized.split('\n');
+  const beginLineIdx = lines.indexOf(MANAGED_BEGIN);
+  const endLineIdx =
+    beginLineIdx !== -1 ? lines.indexOf(MANAGED_END, beginLineIdx + 1) : -1;
 
-  if (beginIdx !== -1 && endIdx !== -1 && endIdx > beginIdx) {
-    const before = normalized.slice(0, beginIdx);
-    const afterStart = endIdx + MANAGED_END.length;
-    const after = normalized.slice(afterStart).replace(/^\n/, '');
+  if (beginLineIdx !== -1 && endLineIdx !== -1) {
+    const beforeLines = lines.slice(0, beginLineIdx);
+    const afterLines = lines.slice(endLineIdx + 1);
+    const before = beforeLines.length > 0 ? `${beforeLines.join('\n')}\n` : '';
+    const after = afterLines.join('\n');
     return `${before}${wrapped}${after}`;
   }
 
@@ -85,13 +114,17 @@ export function computeSpawnDistribution(
   packs: InstalledVoicePack[],
 ): Map<string, number> {
   const enabled = packs.filter((p) => p.isEnabled);
-  const totalFreq = enabled.reduce((sum, p) => sum + p.frequency, 0);
+  const totalFreq = enabled.reduce(
+    (sum, p) => sum + (Number.isFinite(p.frequency) && p.frequency > 0 ? p.frequency : 0),
+    0,
+  );
   const dist = new Map<string, number>();
 
   if (totalFreq === 0) return dist;
 
   for (const p of enabled) {
-    dist.set(p.id, (p.frequency / totalFreq) * 100);
+    const freq = Number.isFinite(p.frequency) && p.frequency > 0 ? p.frequency : 0;
+    dist.set(p.id, (freq / totalFreq) * 100);
   }
 
   return dist;

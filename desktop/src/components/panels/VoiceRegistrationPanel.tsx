@@ -26,7 +26,19 @@ export default function VoiceRegistrationPanel({
   const [mewtatorOpenFailed, setMewtatorOpenFailed] = useState(false);
   const resolved = useMemo(() => resolveVoiceConfig(packs, mutedBasePacks), [packs, mutedBasePacks]);
   const enabledPacks = resolved.enabledPacks;
-  const patchContent = useMemo(() => buildVoicePatch(packs, mutedBasePacks), [packs, mutedBasePacks]);
+  const { patchContent, patchError } = useMemo(() => {
+    try {
+      return {
+        patchContent: buildVoicePatch(packs, mutedBasePacks),
+        patchError: null as string | null,
+      };
+    } catch (e) {
+      return {
+        patchContent: '',
+        patchError: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }, [packs, mutedBasePacks]);
   const distribution = useMemo(() => computeSpawnDistribution(packs), [packs]);
 
   const handleOpenMewtator = async () => {
@@ -79,8 +91,8 @@ export default function VoiceRegistrationPanel({
         </div>
         <button
           onClick={onRegenerate}
-          disabled={!patchDirty && enabledPacks.length > 0}
-          className={`px-4 py-2 text-sm rounded transition-colors ${patchDirty
+          disabled={Boolean(patchError) || (!patchDirty && enabledPacks.length > 0)}
+          className={`px-4 py-2 text-sm rounded transition-colors ${patchDirty && !patchError
               ? 'bg-mew-accent text-white hover:bg-mew-accent/80'
               : 'bg-mew-surface border border-mew-highlight/50 text-mew-muted'
             }`}
@@ -168,9 +180,15 @@ export default function VoiceRegistrationPanel({
             MewVoice/data/catgen.gon.patch
           </span>
         </h3>
-        <pre className="selectable bg-mew-bg border border-mew-highlight/30 rounded-lg p-4 text-sm font-mono text-mew-sage overflow-x-auto">
-          {patchContent}
-        </pre>
+        {patchError ? (
+          <div className="px-3 py-2 rounded bg-red-900/20 border border-red-700/40 text-xs text-red-200">
+            Unable to build voice patch: {patchError}
+          </div>
+        ) : (
+          <pre className="selectable bg-mew-bg border border-mew-highlight/30 rounded-lg p-4 text-sm font-mono text-mew-sage overflow-x-auto">
+            {patchContent}
+          </pre>
+        )}
       </div>
 
       {/* Write target info */}

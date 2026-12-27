@@ -199,9 +199,13 @@ export default function CommunityLibraryPanel({
       audioRef.current = null;
     }
 
-    const url = getCommunityPreviewUrl(packId);
-    const withBust = `${url}${url.includes('?') ? '&' : '?'}_t=${Date.now()}`;
-    const audio = new Audio(withBust);
+    let url: string;
+    try {
+      url = getCommunityPreviewUrl(packId);
+    } catch {
+      return;
+    }
+    const audio = new Audio(url);
     audioRef.current = audio;
     setPlayingPackId(packId);
 
@@ -319,7 +323,13 @@ export default function CommunityLibraryPanel({
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               {packs.map((pack) => {
-                const totalClips = Object.values(pack.clipCounts).reduce((sum, n) => sum + n, 0);
+                const totalClips =
+                  pack.clipCounts && typeof pack.clipCounts === 'object'
+                    ? Object.values(pack.clipCounts).reduce(
+                        (sum, n) => sum + (typeof n === 'number' && Number.isFinite(n) ? n : 0),
+                        0,
+                      )
+                    : 0;
                 const isInstalling = installingPackIds.includes(pack.id);
                 const isInstalled = installedSet.has(pack.id);
                 const isPlaying = playingPackId === pack.id;

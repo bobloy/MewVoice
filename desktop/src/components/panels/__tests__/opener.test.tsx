@@ -5,6 +5,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import InstalledPacksPanel from '../InstalledPacksPanel';
 import SettingsPanel from '../SettingsPanel';
+import { isAllowedExternalUrl, openExternalUrl } from '@/lib/externalLinks';
 
 const mockOpenUrl = vi.fn();
 const mockDetectModPaths = vi.fn();
@@ -149,5 +150,44 @@ describe('SettingsPanel Mewtator download link', () => {
       '_blank',
       'noopener,noreferrer',
     );
+  });
+});
+
+describe('openExternalUrl allowlist', () => {
+  beforeEach(() => {
+    mockOpenUrl.mockReset();
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  it('allows only HTTPS URLs on mewvoice.com and www.nexusmods.com', () => {
+    expect(isAllowedExternalUrl('https://mewvoice.com')).toBe(true);
+    expect(isAllowedExternalUrl('https://mewvoice.com/packs')).toBe(true);
+    expect(isAllowedExternalUrl('https://www.nexusmods.com/mewgenics/mods/1')).toBe(true);
+
+    for (const badUrl of [
+      'http://mewvoice.com',
+      'https://mewvoice.com.evil.com',
+      'https://evil.example',
+      'javascript:alert(1)',
+      'file:///C:/Windows/calc.exe',
+      'https://user@mewvoice.com',
+      'https://mewvoice.com:8443',
+      'not a url',
+    ]) {
+      expect(isAllowedExternalUrl(badUrl)).toBe(false);
+    }
+  });
+
+  it('blocks untrusted URLs without calling opener or window.open', async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+
+    expect(await openExternalUrl('http://mewvoice.com')).toBe(false);
+    expect(await openExternalUrl('https://evil.example/phish')).toBe(false);
+    expect(await openExternalUrl('javascript:alert(1)')).toBe(false);
+
+    expect(mockOpenUrl).not.toHaveBeenCalled();
+    expect(openSpy).not.toHaveBeenCalled();
   });
 });

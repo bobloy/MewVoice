@@ -1,57 +1,162 @@
+use crate::commands::security::{
+    ensure_real_dir, is_windows_reserved_name, read_bounded, validate_mod_root,
+    validate_safe_folder_name,
+};
 use std::fs;
-use std::io::Read;
-use std::path::{Component, PathBuf};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
-/// Reject folder names that could escape <mod_root>/MewVoice/audio/voices/.
-fn validate_safe_folder_name(name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.chars().any(|c| {
-            matches!(c, '/' | '\\' | ':') || c.is_whitespace() || c.is_control()
-        })
+const MAX_ZIP_ENTRIES: usize = 500;
+const MAX_METADATA_BYTES: u64 = 256 * 1024;
+const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_TOTAL_EXTRACTED_BYTES: u64 = 200 * 1024 * 1024;
+
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn is_allowed_audio_ext(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".mp3")
+}
+
+/// Validate a direct child audio filename inside `audio/voices/<folder_name>/`.
+fn validate_safe_audio_filename(filename: &str, relative: &str) -> Result<(), String> {
+    if filename.is_empty()
+        || filename.len() > 255
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains(':')
+        || filename.contains('\0')
+        || filename.ends_with('.')
+        || filename.ends_with(' ')
+        || filename.chars().any(|c| c.is_control())
     {
-        return Err(format!("Invalid pack folder name: {name}"));
+        return Err(format!("Unsafe audio path in ZIP: {relative}"));
+    }
+
+    let mut comps = Path::new(filename).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err(format!("Unsafe audio path in ZIP: {relative}")),
+    }
+
+    if !is_allowed_audio_ext(filename) {
+        return Err(format!(
+            "Unsafe audio path in ZIP (unsupported file extension): {relative}"
+        ));
+    }
+
+    let base_stem = filename.split('.').next().unwrap_or("");
+    if base_stem.is_empty() || is_windows_reserved_name(base_stem) {
+        return Err(format!(
+            "Unsafe audio path in ZIP (reserved filename): {relative}"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validate that a relative entry under `audio/voices/` has no traversal or backslashes.
+fn ensure_clean_relative_path(relative: &str) -> Result<(), String> {
+    if relative.is_empty() || relative.contains('\\') || relative.contains('\0') {
+        return Err(format!("Unsafe audio path in ZIP: {relative}"));
+    }
+    let mut has_component = false;
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(_) => has_component = true,
+            _ => return Err(format!("Unsafe audio path in ZIP: {relative}")),
+        }
+    }
+    if !has_component {
+        return Err(format!("Unsafe audio path in ZIP: {relative}"));
     }
     Ok(())
 }
 
-/// Validate a relative entry path beneath audio/voices/ to prevent ZIP-slip traversal.
-fn validate_safe_relative_audio_path(relative: &str) -> Result<PathBuf, String> {
-    if relative.is_empty() || relative.contains('\\') {
-        return Err(format!("Unsafe audio path in ZIP: {relative}"));
-    }
-    let mut clean = PathBuf::new();
-    for component in std::path::Path::new(relative).components() {
-        match component {
-            Component::Normal(part) => clean.push(part),
-            _ => return Err(format!("Unsafe audio path in ZIP: {relative}")),
+/// Stream a single ZIP entry directly to disk while enforcing per-entry and cumulative limits.
+fn stream_entry_bounded<R: Read>(
+    reader: &mut R,
+    dest: &Path,
+    total_extracted_bytes: &mut u64,
+) -> Result<(), String> {
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| format!("Failed to create staged file: {e}"))?;
+
+    let mut buf = [0u8; 16 * 1024];
+    let mut entry_bytes: u64 = 0;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read ZIP entry: {e}"))?;
+        if n == 0 {
+            break;
         }
+        entry_bytes = entry_bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| "ZIP entry size overflow".to_string())?;
+        if entry_bytes > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "ZIP entry exceeds maximum allowed size of {} MiB",
+                MAX_ENTRY_BYTES / (1024 * 1024)
+            ));
+        }
+        *total_extracted_bytes = total_extracted_bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| "ZIP archive total size overflow".to_string())?;
+        if *total_extracted_bytes > MAX_TOTAL_EXTRACTED_BYTES {
+            return Err(format!(
+                "ZIP archive exceeds maximum uncompressed size of {} MiB",
+                MAX_TOTAL_EXTRACTED_BYTES / (1024 * 1024)
+            ));
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("Failed to write staged file: {e}"))?;
     }
-    if clean.as_os_str().is_empty() {
-        return Err(format!("Unsafe audio path in ZIP: {relative}"));
-    }
-    Ok(clean)
+
+    out.flush()
+        .map_err(|e| format!("Failed to flush staged file: {e}"))?;
+    Ok(())
 }
 
 /// Install a MewVoice ZIP to the Mewtator mod folder.
 ///
-/// Extracts audio/voices/<folder>/ and audio/voices/<folder>.gon
-/// into <mod_root>/MewVoice/. Reads description.json for pack identity.
-/// Ignores any data/catgen.gon.*.patch files in the ZIP (legacy patches).
+/// Extracts ONLY `audio/voices/<folder>.gon` and direct audio children
+/// `audio/voices/<folder>/<clip>.{wav,ogg,mp3}` into `<mod_root>/MewVoice/`
+/// via a unique staging directory while enforcing strict ZIP bomb and path limits.
+/// Ignores legacy `data/catgen.gon.*.patch` files and skips unused `description.json`.
 ///
 /// Returns the installed pack metadata as JSON.
 #[tauri::command]
 pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String> {
-    let file = fs::File::open(&zip_path)
-        .map_err(|e| format!("Failed to open ZIP: {e}"))?;
+    let root = validate_mod_root(&mod_root)?;
+    let canonical_root = fs::canonicalize(&root)
+        .map_err(|e| format!("Failed to resolve mod root directory: {e}"))?;
 
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("Failed to read ZIP: {e}"))?;
+    let file = fs::File::open(&zip_path).map_err(|e| format!("Failed to open ZIP: {e}"))?;
 
-    let mewvoice_dir = PathBuf::from(&mod_root).join("MewVoice");
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Failed to read ZIP: {e}"))?;
 
-    // Single pass: collect metadata, locate the .gon fallback name, and buffer all audio/voices/ files
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP archive contains too many entries (max {MAX_ZIP_ENTRIES})"
+        ));
+    }
+
     let mut pack_name = String::new();
     let mut author = String::new();
     let mut gender = "male".to_string();
@@ -60,39 +165,56 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     let mut clip_counts: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let mut pack_tool_version = String::new();
     let mut gon_entry_name: Option<String> = None;
-    // (relative_path_within_voices/, file_data)
-    let mut audio_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
+    // Pass 1: reject symlinks, read bounded metadata_*.json only, locate top-level .gon fallback.
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().map_err(|e| e.to_string())?.to_string();
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_symlink() {
+            return Err("Unsafe audio path in ZIP (symlink entries are not allowed)".to_string());
+        }
 
+        let name = entry.name().map_err(|e| e.to_string())?.to_string();
         if entry.is_dir() {
             continue;
         }
 
-        // Read metadata files
-        if name == "description.json" || name.starts_with("metadata_") && name.ends_with(".json") {
-            let mut content = String::new();
-            entry.read_to_string(&mut content).map_err(|e| e.to_string())?;
+        // Skip unused description.json completely
+        if name == "description.json" {
+            continue;
+        }
 
-            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&content) {
-                // metadata_<packname>.json has the pack-specific info
-                if name.starts_with("metadata_") {
-                    pack_name = meta.get("name")
+        if name.starts_with("metadata_")
+            && name.ends_with(".json")
+            && !name.contains('/')
+            && !name.contains('\\')
+        {
+            if entry.size() > MAX_METADATA_BYTES {
+                return Err(format!(
+                    "Pack metadata JSON exceeds maximum allowed size of {} KiB",
+                    MAX_METADATA_BYTES / 1024
+                ));
+            }
+            let bytes = read_bounded(entry, MAX_METADATA_BYTES, "pack metadata JSON")?;
+            if let Ok(content) = String::from_utf8(bytes) {
+                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&content) {
+                    pack_name = meta
+                        .get("name")
                         .or_else(|| meta.get("pack_name"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    author = meta.get("author")
+                    author = meta
+                        .get("author")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    gender = meta.get("gender")
+                    gender = meta
+                        .get("gender")
                         .and_then(|v| v.as_str())
                         .unwrap_or("male")
                         .to_string();
-                    description = meta.get("description")
+                    description = meta
+                        .get("description")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
@@ -101,7 +223,6 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
                         clip_counts = counts.clone();
                     }
 
-                    // Extract pack_name for folder identification
                     if let Some(pn) = meta.get("pack_name").and_then(|v| v.as_str()) {
                         folder_name = pn.to_string();
                     }
@@ -113,25 +234,14 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
             continue;
         }
 
-        // Skip legacy patch files
-        if name.starts_with("data/catgen.gon.") && name.ends_with(".patch") {
-            log::info!("Legacy patch detected (ignored): {}", name);
-            continue;
-        }
-
-        // Collect audio/voices/** files
-        if name.starts_with("audio/voices/") {
-            let relative = name.strip_prefix("audio/voices/").unwrap();
-            let safe_relative = validate_safe_relative_audio_path(relative)?;
-
-            // Track the first top-level .gon for folder_name fallback
-            if gon_entry_name.is_none() && name.ends_with(".gon") && !relative.contains('/') {
-                gon_entry_name = Some(name.clone());
+        if let Some(relative) = name.strip_prefix("audio/voices/") {
+            if gon_entry_name.is_none()
+                && relative.ends_with(".gon")
+                && !relative.contains('/')
+                && !relative.contains('\\')
+            {
+                gon_entry_name = Some(name);
             }
-
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
-            audio_files.push((safe_relative, data));
         }
     }
 
@@ -139,9 +249,11 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     if folder_name.is_empty() {
         if let Some(gon) = gon_entry_name.as_deref() {
             let stem = gon
-                .strip_prefix("audio/voices/").unwrap_or(gon)
-                .strip_suffix(".gon").unwrap_or(gon);
-            if !stem.contains('/') {
+                .strip_prefix("audio/voices/")
+                .unwrap_or(gon)
+                .strip_suffix(".gon")
+                .unwrap_or(gon);
+            if !stem.contains('/') && !stem.contains('\\') {
                 folder_name = stem.to_string();
             }
         }
@@ -182,23 +294,190 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
         None
     };
 
-    // The voice_set ID is the folder_name (this is what goes in catgen.gon)
-    let voice_set_id = folder_name.clone();
+    // Prepare non-symlink directory hierarchy inside mod_root
+    let mewvoice_dir = ensure_real_dir(&root, "MewVoice")?;
+    let audio_parent = ensure_real_dir(&mewvoice_dir, "audio")?;
+    let voices_dir = ensure_real_dir(&audio_parent, "voices")?;
 
-    // Extract all buffered audio/voices/ files collected during the single pass above
-    for (relative, data) in audio_files {
-        let dest = mewvoice_dir.join("audio").join("voices").join(&relative);
+    let canonical_voices = fs::canonicalize(&voices_dir)
+        .map_err(|e| format!("Failed to resolve voices directory: {e}"))?;
+    if !canonical_voices.starts_with(&canonical_root) {
+        return Err("Voices directory escapes mod root".to_string());
+    }
 
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Create unique staging directory inside voices_dir (auto-cleaned on drop)
+    let staging_dir = voices_dir.join(format!(".staging_{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&staging_dir)
+        .map_err(|e| format!("Failed to create staging directory: {e}"))?;
+    let _staging_guard = StagingDirGuard {
+        path: staging_dir.clone(),
+    };
+
+    let staging_meta = fs::symlink_metadata(&staging_dir)
+        .map_err(|e| format!("Failed to inspect staging directory: {e}"))?;
+    if staging_meta.file_type().is_symlink() || !staging_meta.is_dir() {
+        return Err("Staging directory is invalid".to_string());
+    }
+    let canonical_staging = fs::canonicalize(&staging_dir)
+        .map_err(|e| format!("Failed to resolve staging directory: {e}"))?;
+    if !canonical_staging.starts_with(&canonical_voices) {
+        return Err("Staging directory escapes voices directory".to_string());
+    }
+
+    let expected_gon_rel = format!("{folder_name}.gon");
+    let expected_dir_prefix = format!("{folder_name}/");
+    let staged_gon_path = staging_dir.join(&expected_gon_rel);
+    let staged_audio_dir = staging_dir.join(&folder_name);
+
+    let mut total_extracted_bytes: u64 = 0;
+    let mut has_gon = false;
+    let mut has_audio = false;
+
+    // Pass 2: validate and stream ONLY entries belonging to this pack into staging_dir
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_symlink() {
+            return Err("Unsafe audio path in ZIP (symlink entries are not allowed)".to_string());
         }
 
-        fs::write(&dest, &data).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.to_string();
+
+        // Skip legacy patch files
+        if name.starts_with("data/catgen.gon.") && name.ends_with(".patch") {
+            log::info!("Legacy patch detected (ignored): {}", name);
+            continue;
+        }
+
+        if name.starts_with("audio\\voices\\")
+            || name.starts_with("audio/voices\\")
+            || name.starts_with("audio\\voices/")
+        {
+            return Err(format!("Unsafe audio path in ZIP: {name}"));
+        }
+
+        let Some(relative) = name.strip_prefix("audio/voices/") else {
+            continue;
+        };
+
+        if entry.is_dir() {
+            let trimmed = relative.trim_end_matches('/');
+            if trimmed.is_empty() || trimmed == folder_name {
+                continue;
+            }
+            return Err(format!(
+                "Unsafe audio path in ZIP (unexpected directory): {relative}"
+            ));
+        }
+
+        ensure_clean_relative_path(relative)?;
+
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "ZIP entry exceeds maximum allowed size of {} MiB",
+                MAX_ENTRY_BYTES / (1024 * 1024)
+            ));
+        }
+        if total_extracted_bytes
+            .checked_add(entry.size())
+            .map_or(true, |n| n > MAX_TOTAL_EXTRACTED_BYTES)
+        {
+            return Err(format!(
+                "ZIP archive exceeds maximum uncompressed size of {} MiB",
+                MAX_TOTAL_EXTRACTED_BYTES / (1024 * 1024)
+            ));
+        }
+
+        if relative == expected_gon_rel {
+            stream_entry_bounded(&mut entry, &staged_gon_path, &mut total_extracted_bytes)?;
+            has_gon = true;
+        } else if let Some(filename) = relative.strip_prefix(&expected_dir_prefix) {
+            validate_safe_audio_filename(filename, relative)?;
+            if !has_audio {
+                fs::create_dir(&staged_audio_dir)
+                    .map_err(|e| format!("Failed to create staged audio directory: {e}"))?;
+                let meta = fs::symlink_metadata(&staged_audio_dir)
+                    .map_err(|e| format!("Failed to inspect staged audio directory: {e}"))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err("Staged audio directory is invalid".to_string());
+                }
+                let canonical_staged_audio = fs::canonicalize(&staged_audio_dir)
+                    .map_err(|e| format!("Failed to resolve staged audio directory: {e}"))?;
+                if !canonical_staged_audio.starts_with(&canonical_voices) {
+                    return Err("Staged audio directory escapes voices directory".to_string());
+                }
+            }
+            let dest = staged_audio_dir.join(filename);
+            stream_entry_bounded(&mut entry, &dest, &mut total_extracted_bytes)?;
+            has_audio = true;
+        } else {
+            return Err(format!(
+                "Unsafe audio path in ZIP (outside pack folder '{folder_name}'): {relative}"
+            ));
+        }
+    }
+
+    // Validate final destinations before swapping in staged content
+    let final_gon = voices_dir.join(&expected_gon_rel);
+    let final_audio_dir = voices_dir.join(&folder_name);
+
+    match fs::symlink_metadata(&final_gon) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err("Refusing to overwrite unsafe .gon destination".to_string());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect .gon destination: {e}")),
+    }
+
+    let mut had_existing_audio_dir = false;
+    match fs::symlink_metadata(&final_audio_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("Refusing to overwrite unsafe audio folder destination".to_string());
+            }
+            let canonical_existing = fs::canonicalize(&final_audio_dir)
+                .map_err(|e| format!("Failed to resolve existing audio folder: {e}"))?;
+            if !canonical_existing.starts_with(&canonical_voices) {
+                return Err("Existing audio folder escapes voices directory".to_string());
+            }
+            had_existing_audio_dir = true;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect audio folder destination: {e}")),
+    }
+
+    let backup_audio_dir = staging_dir.join("._backup_audio");
+    if has_audio {
+        if had_existing_audio_dir {
+            fs::rename(&final_audio_dir, &backup_audio_dir)
+                .map_err(|e| format!("Failed to replace existing audio folder: {e}"))?;
+        }
+        if let Err(e) = fs::rename(&staged_audio_dir, &final_audio_dir) {
+            if had_existing_audio_dir {
+                let _ = fs::rename(&backup_audio_dir, &final_audio_dir);
+            }
+            return Err(format!("Failed to finalize audio folder: {e}"));
+        }
+    }
+
+    if has_gon {
+        if let Err(e) = fs::rename(&staged_gon_path, &final_gon) {
+            if has_audio {
+                let _ = fs::remove_dir_all(&final_audio_dir);
+                if had_existing_audio_dir {
+                    let _ = fs::rename(&backup_audio_dir, &final_audio_dir);
+                }
+            }
+            return Err(format!("Failed to finalize .gon file: {e}"));
+        }
     }
 
     // Ensure description.json (Mewtator) and modinfo.gon (Mewgenics 1.2+) exist even
     // when auto-sync hasn't written a patch yet.
     crate::commands::catgen::ensure_mod_metadata(&mewvoice_dir)?;
+
+    let voice_set_id = folder_name.clone();
 
     // Build result JSON matching InstalledVoicePack interface
     let mut result = serde_json::json!({
@@ -227,22 +506,77 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
 /// Uninstall a voice pack by removing its audio folder and .gon file.
 #[tauri::command]
 pub fn uninstall_pack(mod_root: String, folder_name: String) -> Result<(), String> {
+    let root = validate_mod_root(&mod_root)?;
     validate_safe_folder_name(&folder_name)?;
-    let mewvoice_dir = PathBuf::from(&mod_root).join("MewVoice");
-    let voices_dir = mewvoice_dir.join("audio").join("voices");
+
+    let canonical_root = fs::canonicalize(&root)
+        .map_err(|e| format!("Failed to resolve mod root directory: {e}"))?;
+
+    let mewvoice_dir = root.join("MewVoice");
+    let audio_parent = mewvoice_dir.join("audio");
+    let voices_dir = audio_parent.join("voices");
+
+    for dir in [&mewvoice_dir, &audio_parent, &voices_dir] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("Refusing to traverse symlinked mod directory".to_string());
+                }
+                if !meta.is_dir() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Failed to inspect mod directory: {e}")),
+        }
+    }
+
+    let canonical_voices = fs::canonicalize(&voices_dir)
+        .map_err(|e| format!("Failed to resolve voices directory: {e}"))?;
+    if !canonical_voices.starts_with(&canonical_root) {
+        return Err("Voices directory escapes mod root".to_string());
+    }
 
     // Remove audio folder
     let audio_dir = voices_dir.join(&folder_name);
-    if audio_dir.exists() {
-        fs::remove_dir_all(&audio_dir)
-            .map_err(|e| format!("Failed to remove audio folder: {e}"))?;
+    match fs::symlink_metadata(&audio_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to remove symlinked audio folder".to_string());
+            }
+            if meta.is_dir() {
+                let canonical_audio = fs::canonicalize(&audio_dir)
+                    .map_err(|e| format!("Failed to resolve audio folder: {e}"))?;
+                if !canonical_audio.starts_with(&canonical_voices) {
+                    return Err("Audio folder escapes voices directory".to_string());
+                }
+                fs::remove_dir_all(&audio_dir)
+                    .map_err(|e| format!("Failed to remove audio folder: {e}"))?;
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect audio folder: {e}")),
     }
 
     // Remove .gon file
     let gon_file = voices_dir.join(format!("{}.gon", folder_name));
-    if gon_file.exists() {
-        fs::remove_file(&gon_file)
-            .map_err(|e| format!("Failed to remove .gon file: {e}"))?;
+    match fs::symlink_metadata(&gon_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to remove symlinked .gon file".to_string());
+            }
+            if meta.is_file() {
+                let canonical_gon = fs::canonicalize(&gon_file)
+                    .map_err(|e| format!("Failed to resolve .gon file: {e}"))?;
+                if !canonical_gon.starts_with(&canonical_voices) {
+                    return Err(".gon file escapes voices directory".to_string());
+                }
+                fs::remove_file(&gon_file)
+                    .map_err(|e| format!("Failed to remove .gon file: {e}"))?;
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect .gon file: {e}")),
     }
 
     log::info!("Uninstalled voice pack: {}", folder_name);
@@ -260,7 +594,6 @@ fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
 
 /// Simple ISO timestamp without chrono dependency
 fn chrono_now() -> String {
-    // Use std::time for a basic ISO-ish timestamp
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -286,7 +619,7 @@ mod tests {
         dir
     }
 
-    fn write_test_zip(path: &PathBuf, entries: &[(&str, &[u8])]) {
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = fs::File::create(path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
         for (name, data) in entries {
@@ -296,6 +629,18 @@ mod tests {
             writer.write_all(data).unwrap();
         }
         writer.finish().unwrap();
+    }
+
+    fn assert_no_staging_leftovers(root: &Path) {
+        let voices = root.join("MewVoice").join("audio").join("voices");
+        if voices.exists() {
+            let staging: Vec<_> = fs::read_dir(&voices)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".staging_"))
+                .collect();
+            assert!(staging.is_empty(), "leftover staging dirs: {staging:?}");
+        }
     }
 
     #[test]
@@ -318,7 +663,243 @@ mod tests {
         assert!(err.contains("Unsafe audio path"), "unexpected error: {err}");
         assert!(!root.join("MewVoice").join("escape.txt").exists());
         assert!(!root.join("escape.txt").exists());
+        assert_no_staging_leftovers(&root);
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_pack_rejects_unscoped_pack_entries() {
+        let root = temp_dir("unscoped");
+        let zip_path = root.join("unscoped.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("audio/voices/good_cat.gon", b"voice {}"),
+                ("audio/voices/other_cat/hijack.wav", b"RIFF"),
+            ],
+        );
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("outside pack folder"), "unexpected error: {err}");
+        assert!(!root.join("MewVoice/audio/voices/other_cat").exists());
+        assert!(!root.join("MewVoice/audio/voices/good_cat.gon").exists());
+        assert_no_staging_leftovers(&root);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_pack_rejects_bad_extensions_subdirs_ads_and_reserved_names() {
+        let cases: &[(&str, &str)] = &[
+            ("badext", "audio/voices/good_cat/payload.exe"),
+            ("subdir", "audio/voices/good_cat/nested/normal1.wav"),
+            ("ads", "audio/voices/good_cat/normal1.wav:stream"),
+            ("trailing_dot", "audio/voices/good_cat/normal1.wav."),
+            ("trailing_space", "audio/voices/good_cat/normal1.wav "),
+            ("reserved_con", "audio/voices/good_cat/CON.wav"),
+            ("reserved_com1", "audio/voices/good_cat/com1.ogg"),
+            ("backslash", "audio/voices/good_cat\\normal1.wav"),
+        ];
+
+        for (tag, bad_entry) in cases {
+            let root = temp_dir(tag);
+            let zip_path = root.join("bad.zip");
+            write_test_zip(
+                &zip_path,
+                &[
+                    ("audio/voices/good_cat.gon", b"voice {}"),
+                    (bad_entry, b"RIFF"),
+                ],
+            );
+
+            let err = install_pack(
+                zip_path.to_string_lossy().to_string(),
+                root.to_string_lossy().to_string(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Unsafe audio path"),
+                "case {tag}: unexpected error: {err}"
+            );
+            assert_no_staging_leftovers(&root);
+            fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    #[test]
+    fn install_pack_rejects_reserved_folder_name() {
+        let root = temp_dir("reserved-folder");
+        let zip_path = root.join("con.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("audio/voices/CON.gon", b"voice {}"),
+                ("audio/voices/CON/normal1.wav", b"RIFF"),
+            ],
+        );
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Invalid pack folder name"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_pack_rejects_too_many_entries() {
+        let root = temp_dir("too-many");
+        let zip_path = root.join("many.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for i in 0..=MAX_ZIP_ENTRIES {
+            writer
+                .start_file(
+                    format!("audio/voices/cat/clip{i}.wav"),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"R").unwrap();
+        }
+        writer.finish().unwrap();
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("too many entries"), "unexpected error: {err}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_pack_rejects_oversized_metadata_json() {
+        let root = temp_dir("big-meta");
+        let zip_path = root.join("bigmeta.zip");
+        let big_meta = vec![b' '; (MAX_METADATA_BYTES as usize) + 1];
+        write_test_zip(
+            &zip_path,
+            &[
+                ("metadata_big.json", &big_meta),
+                ("audio/voices/big.gon", b"voice {}"),
+            ],
+        );
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_pack_rejects_oversized_single_entry() {
+        let root = temp_dir("big-entry");
+        let zip_path = root.join("bigentry.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        writer.start_file("audio/voices/bomb.gon", opts).unwrap();
+        writer.write_all(b"voice {}").unwrap();
+        writer
+            .start_file("audio/voices/bomb/normal1.wav", opts)
+            .unwrap();
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..21 {
+            writer.write_all(&zeros).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        assert_no_staging_leftovers(&root);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_pack_rejects_oversized_cumulative_archive() {
+        let root = temp_dir("big-total");
+        let zip_path = root.join("bigtotal.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        writer.start_file("audio/voices/bomb.gon", opts).unwrap();
+        writer.write_all(b"voice {}").unwrap();
+        let chunk = vec![0u8; 1024 * 1024];
+        for idx in 0..11 {
+            writer
+                .start_file(format!("audio/voices/bomb/normal{idx}.wav"), opts)
+                .unwrap();
+            for _ in 0..19 {
+                writer.write_all(&chunk).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeds maximum uncompressed size"),
+            "unexpected error: {err}"
+        );
+        assert_no_staging_leftovers(&root);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_pack_rejects_symlink_entry() {
+        let root = temp_dir("symlink-zip");
+        let zip_path = root.join("symlink.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("audio/voices/cat.gon", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"voice {}").unwrap();
+        writer
+            .add_symlink(
+                "audio/voices/cat/normal1.wav",
+                "/etc/passwd",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let err = install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_no_staging_leftovers(&root);
         fs::remove_dir_all(&root).ok();
     }
 
@@ -330,14 +911,17 @@ mod tests {
 
         let err = uninstall_pack(root.to_string_lossy().to_string(), "../other".to_string())
             .unwrap_err();
-        assert!(err.contains("Invalid pack folder name"), "unexpected error: {err}");
+        assert!(
+            err.contains("Invalid pack folder name"),
+            "unexpected error: {err}"
+        );
         assert!(sibling.exists());
 
         fs::remove_dir_all(&root).ok();
     }
 
     #[test]
-    fn install_and_uninstall_pack_round_trip() {
+    fn install_and_uninstall_pack_round_trip_and_reinstall() {
         let root = temp_dir("roundtrip");
         let zip_path = root.join("pack.zip");
         let metadata = serde_json::json!({
@@ -346,7 +930,7 @@ mod tests {
             "gender": "female",
             "description": "Round-trip pack",
             "pack_name": "custom_test_cat_12345678",
-            "clip_counts": { "Normal": 1 },
+            "clip_counts": { "Normal": 2 },
             "tool_version": "0.4.0"
         })
         .to_string();
@@ -354,9 +938,11 @@ mod tests {
         write_test_zip(
             &zip_path,
             &[
+                ("description.json", b"unused"),
                 ("metadata_custom_test_cat_12345678.json", metadata.as_bytes()),
-                ("audio/voices/custom_test_cat_12345678.gon", b"voice {}"),
-                ("audio/voices/custom_test_cat_12345678/normal1.wav", b"RIFF"),
+                ("audio/voices/custom_test_cat_12345678.gon", b"voice { v1 }"),
+                ("audio/voices/custom_test_cat_12345678/normal1.wav", b"RIFF1"),
+                ("audio/voices/custom_test_cat_12345678/NORMAL2.OGG", b"OGG1"),
             ],
         );
 
@@ -371,9 +957,40 @@ mod tests {
             .join("MewVoice/audio/voices/custom_test_cat_12345678/normal1.wav")
             .exists());
         assert!(root
+            .join("MewVoice/audio/voices/custom_test_cat_12345678/NORMAL2.OGG")
+            .exists());
+        assert!(root
             .join("MewVoice/audio/voices/custom_test_cat_12345678.gon")
             .exists());
         assert!(root.join("MewVoice/modinfo.gon").exists());
+        assert_no_staging_leftovers(&root);
+
+        // Reinstall overwrites existing pack cleanly
+        write_test_zip(
+            &zip_path,
+            &[
+                ("metadata_custom_test_cat_12345678.json", metadata.as_bytes()),
+                ("audio/voices/custom_test_cat_12345678.gon", b"voice { v2 }"),
+                ("audio/voices/custom_test_cat_12345678/normal1.mp3", b"ID3"),
+            ],
+        );
+        install_pack(
+            zip_path.to_string_lossy().to_string(),
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("MewVoice/audio/voices/custom_test_cat_12345678.gon"))
+                .unwrap(),
+            "voice { v2 }"
+        );
+        assert!(root
+            .join("MewVoice/audio/voices/custom_test_cat_12345678/normal1.mp3")
+            .exists());
+        assert!(!root
+            .join("MewVoice/audio/voices/custom_test_cat_12345678/normal1.wav")
+            .exists());
+        assert_no_staging_leftovers(&root);
 
         uninstall_pack(
             root.to_string_lossy().to_string(),

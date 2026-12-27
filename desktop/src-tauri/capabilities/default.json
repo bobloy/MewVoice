@@ -5,14 +5,16 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "dialog:default",
     "dialog:allow-open",
-    "fs:default",
-    "updater:default",
+    "process:allow-restart",
     "updater:allow-check",
     "updater:allow-download-and-install",
-    "process:default",
-    "process:allow-restart",
-    "opener:default"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://mewvoice.com*" },
+        { "url": "https://www.nexusmods.com/mewgenics/mods/1*" }
+      ]
+    }
   ]
 }

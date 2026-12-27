@@ -5,6 +5,8 @@ import {
   detectModPaths,
   readVoicePatch,
   onPackDownloadProgress,
+  getCommunityPreviewUrl,
+  installPublishedPack,
 } from '@/lib/commands';
 
 describe('commands', () => {
@@ -25,5 +27,14 @@ describe('commands', () => {
     const unlisten = await onPackDownloadProgress(() => {});
     expect(typeof unlisten).toBe('function');
     unlisten();
+  });
+
+  it('validates packId in getCommunityPreviewUrl and installPublishedPack', async () => {
+    expect(getCommunityPreviewUrl('pack_123-abc')).toBe('/api/voicepacks/pack_123-abc/preview');
+
+    for (const badId of ['', '../evil', 'pack/sub', 'pack?foo=bar', 'pack#frag', 'a'.repeat(129)]) {
+      expect(() => getCommunityPreviewUrl(badId)).toThrow(/Invalid pack ID/i);
+      await expect(installPublishedPack(badId, 'C:\\mods')).rejects.toThrow(/Invalid pack ID/i);
+    }
   });
 });
