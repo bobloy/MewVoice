@@ -10,12 +10,18 @@ const REMOTE_API_BASE: &str = "https://mewvoice.com/api";
 const ALLOWED_REMOTE_HOST: &str = "mewvoice.com";
 const PROGRESS_EMIT_BYTES: u64 = 64 * 1024;
 const MAX_LIST_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_REMOTE_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const CONNECT_TIMEOUT_SECS: u64 = 15;
 const READ_TIMEOUT_SECS: u64 = 30;
 const LIST_TOTAL_TIMEOUT_SECS: u64 = 30;
+const PREVIEW_TOTAL_TIMEOUT_SECS: u64 = 30;
 const DOWNLOAD_TOTAL_TIMEOUT_SECS: u64 = 120;
 const MAX_REDIRECTS: usize = 3;
+
+const ALLOWED_REMOTE_ACTIONS: &[&str] = &[
+    "Normal", "Hit", "Angry", "Happy", "Death", "Sad", "Hiss", "Purr", "Sing",
+];
 
 struct TempFileGuard {
     path: PathBuf,
@@ -89,6 +95,33 @@ fn build_http_client(total_timeout: Duration) -> Result<reqwest::Client, String>
         .redirect(redirect_policy)
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+}
+
+fn validate_remote_action(action: &str) -> Result<&'static str, String> {
+    ALLOWED_REMOTE_ACTIONS
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(action.trim()))
+        .ok_or_else(|| format!("Invalid voice action: '{action}'"))
+}
+
+fn build_preview_url(pack_id: &str, action: Option<&str>) -> Result<reqwest::Url, String> {
+    let valid_pack_id = validate_pack_id(pack_id)?;
+    let mut url = reqwest::Url::parse(REMOTE_API_BASE)
+        .map_err(|e| format!("Invalid remote URL: {e}"))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| "Invalid remote API base URL".to_string())?;
+        segments.push("voicepacks");
+        segments.push(valid_pack_id);
+        segments.push("preview");
+    }
+    if let Some(raw_action) = action.filter(|s| !s.trim().is_empty()) {
+        let canonical = validate_remote_action(raw_action)?;
+        url.query_pairs_mut().append_pair("action", canonical);
+    }
+    Ok(url)
 }
 
 fn build_download_url(pack_id: &str) -> Result<reqwest::Url, String> {
@@ -298,6 +331,60 @@ pub async fn download_and_install_pack(
     super::install::install_pack(temp_guard.path().to_string_lossy().to_string(), mod_root)
 }
 
+/// Fetch a single preview WAV clip for a published community pack via Rust HTTP client
+/// so Desktop's Cat Playground can pitch-shift and sing community packs without relaxing Worker CORS.
+#[tauri::command]
+pub async fn fetch_remote_preview_clip(
+    pack_id: String,
+    action: Option<String>,
+) -> Result<String, String> {
+    let url = build_preview_url(&pack_id, action.as_deref())?;
+    let client = build_http_client(Duration::from_secs(PREVIEW_TOTAL_TIMEOUT_SECS))?;
+
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch preview clip: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Preview clip unavailable (HTTP {})",
+            response.status().as_u16()
+        ));
+    }
+
+    if let Some(len) = response.content_length() {
+        if len > MAX_REMOTE_PREVIEW_BYTES as u64 {
+            return Err("Remote preview clip exceeds maximum allowed size (2 MiB)".to_string());
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read preview clip response: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_PREVIEW_BYTES {
+            return Err("Remote preview clip exceeds maximum allowed size (2 MiB)".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    if bytes.is_empty() {
+        return Err("Remote preview clip was empty".to_string());
+    }
+
+    use base64::Engine;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(serde_json::json!({
+        "mimeType": "audio/wav",
+        "dataBase64": data_base64,
+    })
+    .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +441,24 @@ mod tests {
     #[test]
     fn build_http_client_succeeds() {
         assert!(build_http_client(Duration::from_secs(30)).is_ok());
+    }
+
+    #[test]
+    fn build_preview_url_validates_pack_id_and_action() {
+        let base = build_preview_url("pack_abc", None).unwrap();
+        assert_eq!(
+            base.as_str(),
+            "https://mewvoice.com/api/voicepacks/pack_abc/preview"
+        );
+
+        let with_action = build_preview_url("pack_abc", Some("sing")).unwrap();
+        assert_eq!(
+            with_action.as_str(),
+            "https://mewvoice.com/api/voicepacks/pack_abc/preview?action=Sing"
+        );
+
+        assert!(build_preview_url("../evil", Some("Normal")).is_err());
+        assert!(build_preview_url("pack_abc", Some("NotAnAction")).is_err());
+        assert!(build_preview_url("pack_abc", Some("Normal&evil=1")).is_err());
     }
 }

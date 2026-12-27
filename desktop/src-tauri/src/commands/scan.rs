@@ -132,6 +132,10 @@ pub fn scan_installed_packs(mod_root: String) -> Result<String, String> {
 }
 
 const SUPPORTED_AUDIO_EXTS: &[&str] = &[".wav", ".ogg", ".mp3"];
+const ACTION_PREFIXES: &[&str] = &[
+    "normal", "hit", "angry", "happy", "death", "sad", "hiss", "purr", "sing",
+];
+const MAX_PACK_CLIP_ENTRIES: usize = 500;
 
 fn is_supported_audio(name_lower: &str) -> bool {
     SUPPORTED_AUDIO_EXTS.iter().any(|ext| name_lower.ends_with(ext))
@@ -147,17 +151,44 @@ fn mime_for_audio(name_lower: &str) -> &'static str {
     }
 }
 
-/// Read one preview clip (preferring normal*) from an installed pack as base64 JSON.
-#[tauri::command]
-pub fn read_pack_preview_clip(mod_root: String, folder_name: String) -> Result<String, String> {
-    let root = validate_mod_root(&mod_root)?;
-    validate_safe_folder_name(&folder_name)?;
+fn validate_safe_audio_filename(file_name: &str) -> Result<(), String> {
+    if file_name.is_empty() || file_name.len() > 128 {
+        return Err("Invalid audio clip filename".to_string());
+    }
+    if file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains(':')
+        || file_name.contains("..")
+        || file_name.starts_with('.')
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid audio clip filename".to_string());
+    }
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    validate_safe_folder_name(stem)?;
+    if !is_supported_audio(&file_name.to_lowercase()) {
+        return Err("Unsupported audio clip file extension".to_string());
+    }
+    Ok(())
+}
+
+fn resolve_pack_audio_dir(
+    mod_root: &str,
+    folder_name: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let root = validate_mod_root(mod_root)?;
+    validate_safe_folder_name(folder_name)?;
 
     let Some((_, voices_dir, canonical_voices)) = resolve_existing_voices_dir(&root)? else {
         return Err("Voice pack audio directory not found".to_string());
     };
 
-    let audio_dir = voices_dir.join(&folder_name);
+    let audio_dir = voices_dir.join(folder_name);
     let audio_meta = fs::symlink_metadata(&audio_dir)
         .map_err(|_| "Voice pack audio directory not found".to_string())?;
     if audio_meta.file_type().is_symlink() || !audio_meta.is_dir() {
@@ -170,9 +201,53 @@ pub fn read_pack_preview_clip(mod_root: String, folder_name: String) -> Result<S
         return Err("Voice pack audio directory escapes voices directory".to_string());
     }
 
+    Ok((audio_dir, canonical_audio, canonical_voices))
+}
+
+fn read_audio_clip_payload(
+    clip_path: &Path,
+    file_name: &str,
+    canonical_audio: &Path,
+    canonical_voices: &Path,
+) -> Result<String, String> {
+    let clip_meta = fs::symlink_metadata(clip_path)
+        .map_err(|e| format!("Failed to inspect clip: {e}"))?;
+    if clip_meta.file_type().is_symlink() || !clip_meta.is_file() {
+        return Err("Refusing to read symlinked audio clip".to_string());
+    }
+
+    let canonical_clip = fs::canonicalize(clip_path)
+        .map_err(|e| format!("Failed to resolve clip path: {e}"))?;
+    if !canonical_clip.starts_with(canonical_voices)
+        || !canonical_clip.starts_with(canonical_audio)
+    {
+        return Err("Audio clip path escapes voices directory".to_string());
+    }
+
+    let file =
+        fs::File::open(&canonical_clip).map_err(|e| format!("Failed to open clip: {e}"))?;
+    let bytes = read_bounded(file, MAX_PREVIEW_CLIP_BYTES, "preview clip")?;
+    use base64::Engine;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    Ok(serde_json::json!({
+        "fileName": file_name,
+        "mimeType": mime_for_audio(&file_name.to_lowercase()),
+        "dataBase64": data_base64,
+    })
+    .to_string())
+}
+
+/// Read one preview clip (preferring normal*) from an installed pack as base64 JSON.
+#[tauri::command]
+pub fn read_pack_preview_clip(mod_root: String, folder_name: String) -> Result<String, String> {
+    let (audio_dir, canonical_audio, canonical_voices) =
+        resolve_pack_audio_dir(&mod_root, &folder_name)?;
+
     let mut files: Vec<(String, PathBuf)> = fs::read_dir(&audio_dir)
         .map_err(|e| format!("Failed to read audio directory: {e}"))?
         .flatten()
+        .take(MAX_PACK_CLIP_ENTRIES)
         .filter_map(|e| {
             let p = e.path();
             let meta = fs::symlink_metadata(&p).ok()?;
@@ -199,32 +274,65 @@ pub fn read_pack_preview_clip(mod_root: String, folder_name: String) -> Result<S
     });
 
     let (file_name, clip_path) = &files[0];
-    let clip_meta = fs::symlink_metadata(clip_path)
-        .map_err(|e| format!("Failed to inspect clip: {e}"))?;
-    if clip_meta.file_type().is_symlink() || !clip_meta.is_file() {
-        return Err("Refusing to read symlinked audio clip".to_string());
+    read_audio_clip_payload(clip_path, file_name, &canonical_audio, &canonical_voices)
+}
+
+/// List all safe audio clip filenames in an installed pack, grouped by canonical action name.
+#[tauri::command]
+pub fn list_pack_clips(mod_root: String, folder_name: String) -> Result<String, String> {
+    let (audio_dir, _, _) = resolve_pack_audio_dir(&mod_root, &folder_name)?;
+
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for action in ACTION_PREFIXES {
+        grouped.insert(capitalize(action), Vec::new());
     }
 
-    let canonical_clip = fs::canonicalize(clip_path)
-        .map_err(|e| format!("Failed to resolve clip path: {e}"))?;
-    if !canonical_clip.starts_with(&canonical_voices)
-        || !canonical_clip.starts_with(&canonical_audio)
-    {
-        return Err("Audio clip path escapes voices directory".to_string());
+    let entries = fs::read_dir(&audio_dir)
+        .map_err(|e| format!("Failed to read audio directory: {e}"))?;
+
+    for entry in entries.flatten().take(MAX_PACK_CLIP_ENTRIES) {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if validate_safe_audio_filename(&name).is_err() {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        for action in ACTION_PREFIXES {
+            if lower.starts_with(action) {
+                if let Some(bucket) = grouped.get_mut(&capitalize(action)) {
+                    bucket.push(name);
+                }
+                break;
+            }
+        }
     }
 
-    let file =
-        fs::File::open(&canonical_clip).map_err(|e| format!("Failed to open clip: {e}"))?;
-    let bytes = read_bounded(file, MAX_PREVIEW_CLIP_BYTES, "preview clip")?;
-    use base64::Engine;
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    for list in grouped.values_mut() {
+        list.sort();
+    }
 
-    Ok(serde_json::json!({
-        "fileName": file_name,
-        "mimeType": mime_for_audio(&file_name.to_lowercase()),
-        "dataBase64": data_base64,
-    })
-    .to_string())
+    serde_json::to_string(&grouped).map_err(|e| format!("Failed to serialize clip list: {e}"))
+}
+
+/// Read a specific named audio clip from an installed pack as base64 JSON.
+#[tauri::command]
+pub fn read_pack_clip(
+    mod_root: String,
+    folder_name: String,
+    file_name: String,
+) -> Result<String, String> {
+    validate_safe_audio_filename(&file_name)?;
+    let (audio_dir, canonical_audio, canonical_voices) =
+        resolve_pack_audio_dir(&mod_root, &folder_name)?;
+    let clip_path = audio_dir.join(&file_name);
+    read_audio_clip_payload(&clip_path, &file_name, &canonical_audio, &canonical_voices)
 }
 
 /// Count audio clips (.wav, .ogg, .mp3) in a voice pack directory, grouped by action prefix.
@@ -420,6 +528,62 @@ mod tests {
         fs::write(mew.join("metadata_big.json"), big).unwrap();
         let (name, _, _, _) = read_pack_metadata(&mew, &canon, "big");
         assert!(name.is_empty());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn list_and_read_pack_clips_validates_filenames_and_groups_actions() {
+        let root = temp_dir("list-read-clips");
+        let pack_dir = root.join("MewVoice/audio/voices/singer_cat");
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(pack_dir.join("normal2.wav"), b"RIFFn2").unwrap();
+        fs::write(pack_dir.join("normal1.wav"), b"RIFFn1").unwrap();
+        fs::write(pack_dir.join("sing1.ogg"), b"OggSs1").unwrap();
+        fs::write(pack_dir.join("notes.txt"), b"ignore").unwrap();
+
+        let listed_json = list_pack_clips(
+            root.to_string_lossy().to_string(),
+            "singer_cat".to_string(),
+        )
+        .unwrap();
+        let listed: serde_json::Value = serde_json::from_str(&listed_json).unwrap();
+        assert_eq!(
+            listed["Normal"],
+            serde_json::json!(["normal1.wav", "normal2.wav"])
+        );
+        assert_eq!(listed["Sing"], serde_json::json!(["sing1.ogg"]));
+        assert_eq!(listed["Hit"], serde_json::json!([]));
+
+        let clip_json = read_pack_clip(
+            root.to_string_lossy().to_string(),
+            "singer_cat".to_string(),
+            "sing1.ogg".to_string(),
+        )
+        .unwrap();
+        let clip: serde_json::Value = serde_json::from_str(&clip_json).unwrap();
+        assert_eq!(clip["fileName"], "sing1.ogg");
+        assert_eq!(clip["mimeType"], "audio/ogg");
+
+        // Reject traversal, alternate data streams, reserved names, and non-audio files
+        for bad in [
+            "../evil.wav",
+            "sub/normal1.wav",
+            "normal1.wav:ads",
+            "CON.wav",
+            "notes.txt",
+            "",
+        ] {
+            assert!(
+                read_pack_clip(
+                    root.to_string_lossy().to_string(),
+                    "singer_cat".to_string(),
+                    bad.to_string()
+                )
+                .is_err(),
+                "expected error for bad clip name '{bad}'"
+            );
+        }
 
         fs::remove_dir_all(&root).ok();
     }

@@ -28,8 +28,11 @@ pub fn run() {
             commands::install::uninstall_pack,
             commands::remote::list_remote_packs,
             commands::remote::download_and_install_pack,
+            commands::remote::fetch_remote_preview_clip,
             commands::scan::scan_installed_packs,
             commands::scan::read_pack_preview_clip,
+            commands::scan::list_pack_clips,
+            commands::scan::read_pack_clip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

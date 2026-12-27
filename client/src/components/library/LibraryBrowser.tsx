@@ -1,6 +1,9 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { deleteVoicePack } from '@/lib/api';
+import type { VoicePackMeta } from '@/types/voicepack';
+import { createCommunityVoiceSource } from '@/lib/playground/voiceSources';
+import { PlaygroundModal } from '@/components/playground/PlaygroundModal';
 import { useLibraryPacks } from '@/components/library/useLibraryPacks';
 import { LibraryToolbar } from '@/components/library/LibraryToolbar';
 import { PackCard } from '@/components/library/PackCard';
@@ -26,6 +29,12 @@ export function LibraryBrowser() {
 
   // Audio preview — only one card plays at a time
   const [playingPackId, setPlayingPackId] = useState<string | null>(null);
+  const [playgroundPack, setPlaygroundPack] = useState<VoicePackMeta | null>(null);
+
+  const playgroundSource = useMemo(
+    () => (playgroundPack ? createCommunityVoiceSource(playgroundPack) : null),
+    [playgroundPack],
+  );
 
   // Infinite scroll sentinel
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -166,6 +175,10 @@ export function LibraryBrowser() {
                   onLoginRequired={login}
                   playingPackId={playingPackId}
                   onPlayStateChange={setPlayingPackId}
+                  onOpenPlayground={(p) => {
+                    setPlayingPackId(null);
+                    setPlaygroundPack(p);
+                  }}
                 />
               ))}
             </div>
@@ -185,6 +198,13 @@ export function LibraryBrowser() {
           </>
         )}
       </div>
+
+      {playgroundSource && (
+        <PlaygroundModal
+          source={playgroundSource}
+          onClose={() => setPlaygroundPack(null)}
+        />
+      )}
     </div>
   );
 }

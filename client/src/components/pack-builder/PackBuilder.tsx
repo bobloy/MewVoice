@@ -11,7 +11,9 @@ import {
 } from '@/types/voicepack';
 import { ActionRecorder } from '@/components/recorder/ActionRecorder';
 import { ResumeSessionModal } from '@/components/pack-builder/ResumeSessionModal';
+import { CatPlayground } from '@/components/playground/CatPlayground';
 import { SteamSignInButton } from '@/components/ui/SteamSignInButton';
+import { createBuilderVoiceSource } from '@/lib/playground/voiceSources';
 import {
   uploadVoicePack,
   publishVoicePack,
@@ -115,6 +117,9 @@ export function PackBuilder() {
   const [publishStatus, setPublishStatus] = useState<'idle' | 'publishing' | 'published' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState('');
   const [doctorOpen, setDoctorOpen] = useState(false);
+  const [playgroundOpen, setPlaygroundOpen] = useState(false);
+
+  const builderPlaygroundSource = useMemo(() => createBuilderVoiceSource(pack), [pack]);
 
   const doctorReport = useMemo(() => analyzeVoicePack(pack), [pack]);
   const totalClips = Object.values(pack.clips).reduce((sum, arr) => sum + arr.length, 0);
@@ -379,11 +384,25 @@ export function PackBuilder() {
           </div>
 
 
-          {/* Progress bar */}
+          {/* Progress bar + Cat Playground toggle */}
           <div className="bg-mew-surface rounded-xl p-4 mb-6 border border-mew-border/30">
-            <div className="flex justify-between text-sm mb-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm mb-2">
               <span className="text-mew-muted">Progress</span>
-              <span className="text-mew-text font-medium">{totalClips} clips recorded</span>
+              <div className="flex items-center gap-3">
+                <span className="text-mew-text font-medium">{totalClips} clips recorded</span>
+                <button
+                  type="button"
+                  onClick={() => setPlaygroundOpen((prev) => !prev)}
+                  aria-expanded={playgroundOpen}
+                  className={`text-xs px-3 py-1 rounded-lg font-medium transition-colors border ${
+                    playgroundOpen
+                      ? 'bg-mew-accent text-white border-mew-accent'
+                      : 'bg-mew-bg hover:bg-mew-highlight/35 text-mew-text border-mew-border/30'
+                  }`}
+                >
+                  {playgroundOpen ? 'Hide Cat Playground' : '🐱 Test in Cat Playground'}
+                </button>
+              </div>
             </div>
             <div className="w-full bg-mew-bg rounded-full h-2">
               <div
@@ -394,6 +413,12 @@ export function PackBuilder() {
               />
             </div>
           </div>
+
+          {playgroundOpen && (
+            <div className="mb-6">
+              <CatPlayground source={builderPlaygroundSource} compact />
+            </div>
+          )}
         </>
       )}
 
@@ -496,12 +521,27 @@ export function PackBuilder() {
               <p className="text-red-400 text-sm">{errorMsg || 'Failed to publish. Try again?'}</p>
             )}
 
-            <button
-              onClick={handleReset}
-              className="text-mew-muted hover:text-mew-text text-sm underline transition-colors"
-            >
-              Create another voice pack
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-4 pt-1">
+              <button
+                type="button"
+                onClick={() => setPlaygroundOpen((prev) => !prev)}
+                className="text-mew-accent hover:underline text-sm font-medium transition-colors"
+              >
+                {playgroundOpen ? 'Hide Cat Playground' : '🐱 Test in Cat Playground'}
+              </button>
+              <button
+                onClick={handleReset}
+                className="text-mew-muted hover:text-mew-text text-sm underline transition-colors"
+              >
+                Create another voice pack
+              </button>
+            </div>
+
+            {playgroundOpen && (
+              <div className="text-left pt-4">
+                <CatPlayground source={builderPlaygroundSource} compact />
+              </div>
+            )}
           </div>
         ) : (
           <>

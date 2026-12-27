@@ -128,6 +128,25 @@ export async function readPackPreviewClip(
   return JSON.parse(json);
 }
 
+export async function listPackClips(
+  modRoot: string,
+  folderName: string,
+): Promise<Record<string, string[]>> {
+  if (!isTauri()) return {};
+  const json = await tauriInvoke<string>('list_pack_clips', { modRoot, folderName });
+  return JSON.parse(json);
+}
+
+export async function readPackClip(
+  modRoot: string,
+  folderName: string,
+  fileName: string,
+): Promise<{ fileName: string; mimeType: string; dataBase64: string }> {
+  if (!isTauri()) throw new Error('Local audio preview requires the desktop app');
+  const json = await tauriInvoke<string>('read_pack_clip', { modRoot, folderName, fileName });
+  return JSON.parse(json);
+}
+
 // ── Community library (desktop-safe path via Tauri invoke) ──
 
 function buildLibraryQuery(
@@ -182,10 +201,42 @@ function assertValidPackId(packId: string): string {
   return packId;
 }
 
-export function getCommunityPreviewUrl(packId: string): string {
+export function getCommunityPreviewUrl(packId: string, action?: string): string {
   const validPackId = assertValidPackId(packId);
   const apiBase = isTauri() ? REMOTE_API_BASE : WEB_API_BASE;
-  return `${apiBase}/voicepacks/${encodeURIComponent(validPackId)}/preview`;
+  const base = `${apiBase}/voicepacks/${encodeURIComponent(validPackId)}/preview`;
+  if (!action) return base;
+  const params = new URLSearchParams({ action });
+  return `${base}?${params.toString()}`;
+}
+
+export async function fetchCommunityPreviewClip(
+  packId: string,
+  action?: string,
+): Promise<{ mimeType: string; dataBase64: string }> {
+  const validPackId = assertValidPackId(packId);
+  if (isTauri()) {
+    const json = await tauriInvoke<string>('fetch_remote_preview_clip', {
+      packId: validPackId,
+      action: action ?? null,
+    });
+    return JSON.parse(json);
+  }
+
+  const url = getCommunityPreviewUrl(validPackId, action);
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch preview clip (HTTP ${response.status})`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return {
+    mimeType: response.headers.get('content-type') || 'audio/wav',
+    dataBase64: btoa(binary),
+  };
 }
 
 export async function installPublishedPack(packId: string, modRoot: string): Promise<InstalledVoicePack> {
