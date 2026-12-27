@@ -3,6 +3,13 @@ on:
   push:
     branches:
       - release
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish-tauri:
     permissions:
@@ -17,13 +24,15 @@ jobs:
             label: linux
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v7
-      - name: setup node
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: lts/*
+          persist-credentials: false
+      - name: setup node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       # ── Linux system dependencies (Tauri / WebKitGTK) ──────────────────
       - name: install Linux dependencies
@@ -37,11 +46,11 @@ jobs:
             patchelf
 
       - name: install frontend dependencies
-        run: npm install
+        run: npm ci
         working-directory: ./desktop
       - name: build and publish release
         id: tauri
-        uses: tauri-apps/tauri-action@v1
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -53,6 +62,7 @@ jobs:
           releaseDraft: true
           prerelease: false
           projectPath: ./desktop
+          args: '-- --locked'
 
       # ── Hash (AV reputation runs in reputation.yml on release publish) ──────
 
@@ -90,48 +100,91 @@ jobs:
           "sha_dir=$shaDir"                  | Out-File -Append $env:GITHUB_OUTPUT
           "installer_name=$($primary.Name)"  | Out-File -Append $env:GITHUB_OUTPUT
 
-      - name: Locate installer and compute SHA-256 (Linux)
+      - name: Locate installers and compute SHA-256 (Linux)
         if: matrix.label == 'linux'
         id: hash-linux
         shell: bash
         run: |
-          # Prefer AppImage, fall back to .deb
-          artifact=$(find desktop/src-tauri/target/release/bundle/appimage \
-                     -name "*.AppImage" 2>/dev/null | head -1)
-          if [ -z "$artifact" ]; then
-            artifact=$(find desktop/src-tauri/target/release/bundle/deb \
-                       -name "*.deb" 2>/dev/null | head -1)
-          fi
-          if [ -z "$artifact" ]; then
-            echo "::error::No Linux installer artifact found"
+          set -euo pipefail
+
+          artifacts=()
+          for spec in \
+            "desktop/src-tauri/target/release/bundle/appimage:*.AppImage" \
+            "desktop/src-tauri/target/release/bundle/deb:*.deb" \
+            "desktop/src-tauri/target/release/bundle/rpm:*.rpm"
+          do
+            dir="${spec%%:*}"
+            pattern="${spec#*:}"
+            if [ -d "$dir" ]; then
+              while IFS= read -r -d '' found; do
+                artifacts+=("$found")
+              done < <(find "$dir" -maxdepth 1 -type f -name "$pattern" -print0 | sort -z)
+            fi
+          done
+
+          if [ "${#artifacts[@]}" -eq 0 ]; then
+            echo "::error::No Linux installer artifacts found"
             exit 1
           fi
 
-          hash=$(sha256sum "$artifact" | awk '{print $1}')
-          name=$(basename "$artifact")
-          sha_file="$RUNNER_TEMP/${name}.sha256"
-          echo "$hash  $name" > "$sha_file"
+          sha_dir="$RUNNER_TEMP/linux-sha256"
+          mkdir -p "$sha_dir"
 
-          echo "sha256=$hash"               >> "$GITHUB_OUTPUT"
-          echo "installer_path=$artifact"   >> "$GITHUB_OUTPUT"
-          echo "sha_file=$sha_file"         >> "$GITHUB_OUTPUT"
-          echo "installer_name=$name"       >> "$GITHUB_OUTPUT"
+          for artifact in "${artifacts[@]}"; do
+            hash=$(sha256sum "$artifact" | awk '{print $1}')
+            name=$(basename "$artifact")
+            echo "$hash  $name" > "$sha_dir/${name}.sha256"
+          done
+
+          primary="${artifacts[0]}"
+          primary_hash=$(sha256sum "$primary" | awk '{print $1}')
+          primary_name=$(basename "$primary")
+
+          {
+            echo "sha256=$primary_hash"
+            echo "installer_path=$primary"
+            echo "sha_dir=$sha_dir"
+            echo "installer_name=$primary_name"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload SHA-256 checksums to release (Windows)
         if: matrix.label == 'windows'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA_DIR: ${{ steps.hash-windows.outputs.sha_dir }}
         run: |
+          $ErrorActionPreference = "Stop"
           $version = (Get-Content desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
-          $shaFiles = Get-ChildItem "${{ steps.hash-windows.outputs.sha_dir }}" -Filter "*.sha256" | ForEach-Object { $_.FullName }
-          gh release upload "MewVoice-v$version" $shaFiles --clobber
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            Write-Error "Invalid version '$version' in desktop/src-tauri/tauri.conf.json"
+            exit 1
+          }
+          $shaFiles = @(Get-ChildItem -LiteralPath $env:SHA_DIR -Filter "*.sha256" | ForEach-Object { $_.FullName })
+          if ($shaFiles.Count -eq 0) {
+            Write-Error "No .sha256 files found in $env:SHA_DIR"
+            exit 1
+          }
+          gh release upload --repo $env:GITHUB_REPOSITORY --clobber '--' "MewVoice-v$version" $shaFiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload SHA-256 checksum to release (Linux)
+      - name: Upload SHA-256 checksums to release (Linux)
         if: matrix.label == 'linux'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA_DIR: ${{ steps.hash-linux.outputs.sha_dir }}
         run: |
+          set -euo pipefail
           version=$(jq -r '.version' desktop/src-tauri/tauri.conf.json)
-          gh release upload "MewVoice-v$version" "${{ steps.hash-linux.outputs.sha_file }}" --clobber
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '$version' in desktop/src-tauri/tauri.conf.json"
+            exit 1
+          fi
+          shopt -s nullglob
+          sha_files=("$SHA_DIR"/*.sha256)
+          if [ "${#sha_files[@]}" -eq 0 ]; then
+            echo "::error::No .sha256 files found in $SHA_DIR"
+            exit 1
+          fi
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "MewVoice-v$version" "${sha_files[@]}"

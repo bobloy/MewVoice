@@ -49,7 +49,7 @@ const SUITES = {
 
 const selected = requested === 'all' ? Object.keys(SUITES) : [requested];
 for (const name of selected) {
-  if (!SUITES[name]) {
+  if (!Object.hasOwn(SUITES, name)) {
     console.error(`Unknown suite "${name}". Expected one of: all, ${Object.keys(SUITES).join(', ')}`);
     process.exit(1);
   }

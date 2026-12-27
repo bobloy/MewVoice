@@ -12,6 +12,11 @@ worker/dist/
 # Environment and configuration files
 .env
 .env.local
+.env.*
+!.env.example
+*.key
+*.pem
+.dev.vars
 worker/.dev.vars
 
 # Data and temporary files

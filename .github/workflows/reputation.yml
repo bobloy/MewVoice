@@ -9,10 +9,13 @@ on:
         required: true
         type: string
 
+permissions: {}
+
 # Only runs when a draft is promoted to a real release, so every submission
 # corresponds to a binary that was actually shipped.
 jobs:
   av-submission:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -23,43 +26,81 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          gh release download "$TAG" \
-            --repo "${{ github.repository }}" \
-            --pattern "*.sha256" \
-            --dir "$RUNNER_TEMP"
+          set -euo pipefail
 
-          # Build a table of all checksums (one per platform artifact)
+          if ! [[ "$TAG" =~ ^MewVoice-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag '$TAG' (expected MewVoice-vX.Y.Z)"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          gh release download \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.sha256" \
+            --dir "$RUNNER_TEMP" \
+            -- "$TAG"
+
+          # Collect and validate all checksum files (one per platform artifact)
+          shopt -s nullglob
+          sha_files=("$RUNNER_TEMP"/*.sha256)
+          if [ "${#sha_files[@]}" -eq 0 ]; then
+            echo "::error::No .sha256 assets found for release '$TAG'"
+            exit 1
+          fi
+          mapfile -t sha_files < <(printf '%s\n' "${sha_files[@]}" | sort)
+
           table=""
           vt_hashes=""
-          for sha_file in "$RUNNER_TEMP"/*.sha256; do
+          first_hash=""
+          first_name=""
+          for sha_file in "${sha_files[@]}"; do
             [ -f "$sha_file" ] || continue
-            content=$(cat "$sha_file")
-            hash=$(awk '{print $1}' <<< "$content")
-            name=$(awk '{print $2}' <<< "$content" | tr -d '[:space:]')
-            table="${table}| \`${name}\` | \`${hash}\` |\n"
-            vt_hashes="${vt_hashes}${hash}:${name}\n"
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+              raw_line="${raw_line%$'\r'}"
+              [ -z "$raw_line" ] && continue
+              read -r hash name extra <<< "$raw_line" || true
+              if [ -n "${extra:-}" ] || ! [[ "${hash:-}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${name:-}" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == *..* ]]; then
+                echo "::error::Invalid .sha256 entry in $(basename "$sha_file")"
+                exit 1
+              fi
+              if [ -z "$first_hash" ]; then
+                first_hash="$hash"
+                first_name="$name"
+              fi
+              row="| \`${name}\` | \`${hash}\` |"
+              vt_entry="${hash}:${name}"
+              if [ -z "$table" ]; then
+                table="$row"
+                vt_hashes="$vt_entry"
+              else
+                table="${table}"$'\n'"${row}"
+                vt_hashes="${vt_hashes}"$'\n'"${vt_entry}"
+              fi
+            done < "$sha_file"
           done
 
-          # Export first hash for backwards compat (Windows installer)
-          first_file=$(find "$RUNNER_TEMP" -name "*.sha256" | sort | head -1)
-          first_hash=$(awk '{print $1}' < "$first_file")
-          first_name=$(awk '{print $2}' < "$first_file" | tr -d '[:space:]')
+          if [ -z "$first_hash" ]; then
+            echo "::error::No valid .sha256 entries found for release '$TAG'"
+            exit 1
+          fi
 
-          echo "sha256=$first_hash"        >> "$GITHUB_OUTPUT"
+          # Export first hash for backwards compat (Windows installer)
+          echo "sha256=$first_hash"         >> "$GITHUB_OUTPUT"
           echo "installer_name=$first_name" >> "$GITHUB_OUTPUT"
 
-          # Multi-line outputs for the summary
+          # Multi-line outputs for the summary using random delimiters
+          table_delim="TABLE_$(openssl rand -hex 8)"
           {
-            echo "table<<TABLEEOF"
-            echo -e "$table"
-            echo "TABLEEOF"
+            echo "table<<${table_delim}"
+            printf '%s\n' "$table"
+            echo "${table_delim}"
           } >> "$GITHUB_OUTPUT"
 
+          vt_delim="VT_$(openssl rand -hex 8)"
           {
-            echo "vt_hashes<<VTEOF"
-            echo -e "$vt_hashes"
-            echo "VTEOF"
+            echo "vt_hashes<<${vt_delim}"
+            printf '%s\n' "$vt_hashes"
+            echo "${vt_delim}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Submit to VirusTotal
@@ -67,13 +108,19 @@ jobs:
         env:
           VT_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.hash.outputs.tag }}
+          VT_HASHES: ${{ steps.hash.outputs.vt_hashes }}
         if: env.VT_API_KEY != ''
         run: |
-          tag="${{ steps.hash.outputs.tag }}"
+          set -euo pipefail
 
           # Submit each artifact to VirusTotal (files > 32 MB require /files/upload_url)
           while IFS=: read -r hash name; do
             [ -z "$hash" ] && continue
+            if ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == *..* ]]; then
+              echo "::error::Invalid hash entry for '$name'"
+              exit 1
+            fi
             echo "--- Checking $name ($hash) ---"
 
             http_code=$(curl -s -o /dev/null -w "%{http_code}" \
@@ -84,12 +131,25 @@ jobs:
               echo "Hash already known to VirusTotal — skipping upload."
             else
               echo "Hash not yet known — downloading and uploading..."
-              gh release download "$tag" \
-                --repo "${{ github.repository }}" \
-                --pattern "$name" \
-                --dir "$RUNNER_TEMP"
+              gh release download \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern="$name" \
+                --dir "$RUNNER_TEMP" \
+                --clobber \
+                -- "$TAG"
 
               file_path="$RUNNER_TEMP/$name"
+              if [ ! -f "$file_path" ]; then
+                echo "::error::Downloaded file not found: $file_path"
+                exit 1
+              fi
+
+              actual_hash=$(sha256sum "$file_path" | awk '{print $1}')
+              if [ "$actual_hash" != "$hash" ]; then
+                echo "::error::SHA-256 mismatch for $name (expected $hash, got $actual_hash)"
+                exit 1
+              fi
+
               file_size=$(stat -c%s "$file_path")
               upload_url="https://www.virustotal.com/api/v3/files"
 
@@ -107,6 +167,11 @@ jobs:
                 upload_url=$(echo "$url_body" | jq -r '.data')
               fi
 
+              if [[ "$upload_url" != https://www.virustotal.com/* ]]; then
+                echo "::error::Unexpected VirusTotal upload URL: $upload_url"
+                exit 1
+              fi
+
               resp=$(curl -sS -w $'\n%{http_code}' \
                 -H "x-apikey: $VT_API_KEY" \
                 -F "file=@$file_path" \
@@ -122,7 +187,7 @@ jobs:
             fi
 
             echo "Results: https://www.virustotal.com/gui/file/$hash"
-          done <<< "${{ steps.hash.outputs.vt_hashes }}"
+          done <<< "$VT_HASHES"
 
       - name: Write job summary
         env:

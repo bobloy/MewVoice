@@ -38,12 +38,11 @@ jobs:
   upload-nexusmods:
     if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Resolve release metadata
         id: meta
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_BODY: ${{ github.event.release.body }}
@@ -54,20 +53,24 @@ jobs:
 
           if [ "$EVENT_NAME" = "release" ]; then
             tag="$RELEASE_TAG"
-            body="$RELEASE_BODY"
             dry_run="false"
           else
             tag="$INPUT_TAG"
-            body="$(gh release view "$tag" --repo "${{ github.repository }}" --json body --jq '.body')"
             dry_run="$INPUT_DRY_RUN"
           fi
 
-          version="${tag#MewVoice-}"
-          version="${version#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Cannot derive a x.y.z version from tag '$tag'"
+          if ! [[ "$tag" =~ ^MewVoice-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag '$tag' (expected MewVoice-vX.Y.Z)"
             exit 1
           fi
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            body="$RELEASE_BODY"
+          else
+            body="$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq '.body' -- "$tag")"
+          fi
+
+          version="${tag#MewVoice-v}"
 
           {
             echo "tag=$tag"
@@ -161,6 +164,7 @@ jobs:
       - name: Download and zip installers
         id: package
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -177,8 +181,8 @@ jobs:
           rpm="MewVoice-${VERSION}-1.x86_64.rpm"
 
           for asset in "$msi" "$exe" "$deb" "$appimage" "$rpm"; do
-            gh release download "$TAG" --repo "${{ github.repository }}" \
-              --pattern "$asset" --dir "$asset_dir"
+            gh release download --repo "$GITHUB_REPOSITORY" \
+              --pattern="$asset" --dir "$asset_dir" -- "$TAG"
             [ -s "$asset_dir/$asset" ] || { echo "::error::Missing or empty asset $asset"; exit 1; }
           done
 
@@ -202,7 +206,7 @@ jobs:
       - name: Upload MSI (primary) to NexusMods
         id: upload_msi
         if: steps.meta.outputs.dry_run != 'true'
-        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ steps.nexus.outputs.msi_file_id }}
@@ -221,7 +225,7 @@ jobs:
       - name: Upload Windows setup.exe to NexusMods
         id: upload_exe
         if: steps.meta.outputs.dry_run != 'true'
-        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ steps.nexus.outputs.exe_file_id }}
@@ -238,7 +242,7 @@ jobs:
       - name: Upload .deb to NexusMods
         id: upload_deb
         if: steps.meta.outputs.dry_run != 'true'
-        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ steps.nexus.outputs.deb_file_id }}
@@ -255,7 +259,7 @@ jobs:
       - name: Upload AppImage to NexusMods
         id: upload_appimage
         if: steps.meta.outputs.dry_run != 'true'
-        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ steps.nexus.outputs.appimage_file_id }}
@@ -272,7 +276,7 @@ jobs:
       - name: Upload .rpm to NexusMods
         id: upload_rpm
         if: steps.meta.outputs.dry_run != 'true'
-        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
           file_id: ${{ steps.nexus.outputs.rpm_file_id }}
