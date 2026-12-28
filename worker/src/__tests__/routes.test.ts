@@ -66,6 +66,7 @@ function createMockEnv(overrides: Partial<Env> = {}) {
   const r2 = new Map<string, StoredObject>();
   const sqlQueries: Array<{ sql: string; bound: unknown[] }> = [];
   const r2Deletes: string[] = [];
+  let r2GetCount = 0;
   let failNextPackInsert = false;
   let forcePublishZeroChanges = false;
   let batchCallCount = 0;
@@ -154,10 +155,20 @@ function createMockEnv(overrides: Partial<Env> = {}) {
         if (!row || row.published !== 0 || !isWithinSevenDays(row.created_at)) return null;
         return { r2_key: row.r2_key };
       }
+      if (sql.startsWith('SELECT r2_key, clip_counts FROM packs WHERE id = ? AND published = 1')) {
+        const row = packs.get(String(bound[0]));
+        if (!row || row.published !== 1) return null;
+        return { r2_key: row.r2_key, clip_counts: row.clip_counts };
+      }
       if (sql.startsWith('SELECT r2_key FROM packs WHERE id = ? AND published = 1')) {
         const row = packs.get(String(bound[0]));
         if (!row || row.published !== 1) return null;
         return { r2_key: row.r2_key };
+      }
+      if (sql.startsWith('SELECT steam_id, r2_key, clip_counts FROM packs WHERE id = ? AND published = 1')) {
+        const row = packs.get(String(bound[0]));
+        if (!row || row.published !== 1) return null;
+        return { steam_id: row.steam_id, r2_key: row.r2_key, clip_counts: row.clip_counts };
       }
       if (sql.startsWith('SELECT steam_id, r2_key FROM packs WHERE id = ? AND published = 1')) {
         const row = packs.get(String(bound[0]));
@@ -332,6 +343,7 @@ function createMockEnv(overrides: Partial<Env> = {}) {
         });
       },
       get: async (key: string) => {
+        r2GetCount++;
         const item = r2.get(key);
         if (!item) return null;
         return {
@@ -366,6 +378,7 @@ function createMockEnv(overrides: Partial<Env> = {}) {
     setFailNextPackInsert: (v: boolean) => { failNextPackInsert = v; },
     setForcePublishZeroChanges: (v: boolean) => { forcePublishZeroChanges = v; },
     getBatchCallCount: () => batchCallCount,
+    getR2GetCount: () => r2GetCount,
   };
 }
 
@@ -1565,5 +1578,162 @@ describe('worker HTTP routes integration', () => {
         ctx,
       )).status,
     ).toBe(429);
+  });
+
+  it('serves deterministic indexed previews per action, normalizes cache keys, rejects out-of-range without R2 read, and evicts indexed keys on delete', async () => {
+    const { env, getR2GetCount } = createMockEnv();
+    const { ctx, flush } = createMockCtx();
+    const ownerToken = await createJwtToken(
+      { steam_id: '76561198000000099', persona_name: 'IndexedCat', avatar_url: '' },
+      TEST_SECRET,
+    );
+
+    // Build pack with 2 distinct Normal clips (0.10s vs 0.15s) and 1 Hit clip (0.12s)
+    const fd = new FormData();
+    fd.append('name', 'Multi Clip Cat');
+    fd.append('author', 'IndexedCat');
+    fd.append('gender', 'female');
+    fd.append('description', 'Tests indexed per-action previews');
+    const wavNormal0 = makeValidWavBlob(0.1);
+    const wavNormal1 = makeValidWavBlob(0.15);
+    const wavHit0 = makeValidWavBlob(0.12);
+    fd.append('clips', wavNormal0, 'normal1.wav');
+    fd.append('clip_actions', 'Normal');
+    fd.append('clips', wavNormal1, 'normal2.wav');
+    fd.append('clip_actions', 'Normal');
+    fd.append('clips', wavHit0, 'hit1.wav');
+    fd.append('clip_actions', 'Hit');
+
+    const buildRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/build', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '10.9.0.1' },
+        body: fd,
+      }),
+      env,
+      ctx,
+    );
+    expect(buildRes.status).toBe(200);
+    const built = (await buildRes.json()) as { id: string; claimToken: string };
+
+    const pubRes = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}/publish`, {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'fetch',
+          'X-Build-Token': built.claimToken,
+          Cookie: `${HOST_COOKIE_NAME}=${ownerToken}`,
+          'CF-Connecting-IP': '10.9.0.1',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(pubRes.status).toBe(200);
+
+    // index without action -> 400
+    const noAction = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}/preview?index=0`, {
+        headers: { 'CF-Connecting-IP': '10.9.0.2' },
+      }),
+      env,
+      ctx,
+    );
+    expect(noAction.status).toBe(400);
+
+    // Invalid index values -> 400
+    for (const bad of ['-1', 'abc', '100', '1.5']) {
+      const res = await app.fetch(
+        new Request(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=${bad}`, {
+          headers: { 'CF-Connecting-IP': '10.9.0.2' },
+        }),
+        env,
+        ctx,
+      );
+      expect(res.status).toBe(400);
+    }
+
+    // Pin Math.random to 0 so any accidental fallback to random selection always returns index 0
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+
+    // Fetch Normal index 0 and index 1 with junk query params; verify distinct clips & normalized cache keys
+    const n0Res = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=normal&index=0&_t=111&junk=a`, {
+        headers: { 'CF-Connecting-IP': '10.9.0.2' },
+      }),
+      env,
+      ctx,
+    );
+    expect(n0Res.status).toBe(200);
+    const n0Bytes = await n0Res.arrayBuffer();
+    expect(n0Bytes.byteLength).toBe(wavNormal0.size);
+
+    const n1Res = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=NORMAL&index=1&_t=222`, {
+        headers: { 'CF-Connecting-IP': '10.9.0.2' },
+      }),
+      env,
+      ctx,
+    );
+    expect(n1Res.status).toBe(200);
+    const n1Bytes = await n1Res.arrayBuffer();
+    expect(n1Bytes.byteLength).toBe(wavNormal1.size);
+    expect(n0Bytes.byteLength).not.toBe(n1Bytes.byteLength);
+
+    const h0Res = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Hit&index=0`, {
+        headers: { 'CF-Connecting-IP': '10.9.0.2' },
+      }),
+      env,
+      ctx,
+    );
+    expect(h0Res.status).toBe(200);
+    expect((await h0Res.arrayBuffer()).byteLength).toBe(wavHit0.size);
+
+    await flush();
+    expect(cachePutKeys).toContain(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=0`);
+    expect(cachePutKeys).toContain(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=1`);
+    expect(cachePutKeys).toContain(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Hit&index=0`);
+
+    // Out-of-range index returns 404 early from D1 clip_counts WITHOUT reading R2
+    const r2Before = getR2GetCount();
+    const oobNormal = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=2`, {
+        headers: { 'CF-Connecting-IP': '10.9.0.2' },
+      }),
+      env,
+      ctx,
+    );
+    expect(oobNormal.status).toBe(404);
+    const oobSing = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Sing&index=0`, {
+        headers: { 'CF-Connecting-IP': '10.9.0.2' },
+      }),
+      env,
+      ctx,
+    );
+    expect(oobSing.status).toBe(404);
+    expect(getR2GetCount()).toBe(r2Before);
+
+    // Delete evicts indexed cache keys as well as base and per-action keys
+    const delRes = await app.fetch(
+      new Request(`https://mewvoice.com/api/voicepacks/${built.id}`, {
+        method: 'DELETE',
+        headers: {
+          Cookie: `${HOST_COOKIE_NAME}=${ownerToken}`,
+          'X-Requested-With': 'fetch',
+        },
+      }),
+      env,
+      ctx,
+    );
+    expect(delRes.status).toBe(200);
+    await flush();
+    expect(cacheDeleteKeys).toContain(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=0`);
+    expect(cacheDeleteKeys).toContain(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=1`);
+    expect(cacheDeleteKeys).toContain(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Hit&index=0`);
+    expect(cacheStore.has(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=0`)).toBe(false);
+    expect(cacheStore.has(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=1`)).toBe(false);
+    expect(cacheStore.has(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Hit&index=0`)).toBe(false);
   });
 });

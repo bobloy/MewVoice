@@ -157,10 +157,16 @@ export function getPublishedDownloadUrl(id: string): string {
   return `${API_BASE}/voicepacks/${encodeURIComponent(id)}/download-published`;
 }
 
-/** Get a preview audio URL for a published voice pack (random clip, optionally filtered by action) */
-export function getPreviewUrl(id: string, action?: string): string {
+/** Get a preview audio URL for a published voice pack (optionally filtered by action and bounded clip index) */
+export function getPreviewUrl(id: string, action?: string, index?: number): string {
   const base = `${API_BASE}/voicepacks/${encodeURIComponent(id)}/preview`;
-  if (!action) return base;
-  const params = new URLSearchParams({ action });
-  return `${base}?${params.toString()}`;
+  const params = new URLSearchParams();
+  if (action) {
+    params.set('action', action);
+    if (index !== undefined && Number.isInteger(index) && index >= 0) {
+      params.set('index', String(index));
+    }
+  }
+  const query = params.toString();
+  return query ? `${base}?${query}` : base;
 }

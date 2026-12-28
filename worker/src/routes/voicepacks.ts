@@ -707,7 +707,26 @@ voicepackRoutes.post('/:packId/vote', rateLimit({ bucket: 'vote', limit: 60, win
   return c.json({ score: newScore, userVote: vote });
 });
 
-/** Preview a random WAV clip from a published pack */
+/** Safely parse a D1 clip_counts JSON string into a canonical action -> non-negative integer map. */
+function parseClipCountsJson(raw: string | null | undefined): Record<string, number> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const out: Record<string, number> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      const canonical = VALID_ACTION_CANONICAL.get(key.toLowerCase());
+      if (canonical && typeof val === 'number' && Number.isInteger(val) && val >= 0) {
+        out[canonical] = Math.min(val, MAX_CLIP_COUNT);
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** Preview a WAV clip from a published pack (random, or deterministic by action + bounded index) */
 voicepackRoutes.get('/:packId/preview', rateLimit({ bucket: 'preview', limit: 120, windowMs: 60_000 }), async (c) => {
   const packId = c.req.param('packId');
   if (!SAFE_PACK_ID_RE.test(packId)) {
@@ -723,11 +742,30 @@ voicepackRoutes.get('/:packId/preview', rateLimit({ bucket: 'preview', limit: 12
     }
   }
 
-  // Normalize cache key: origin + pathname + validated action only (ignores _t and unknown params)
+  const rawIndex = c.req.query('index');
+  let validatedIndex: number | undefined;
+  if (rawIndex !== undefined && rawIndex !== '') {
+    if (!validatedAction) {
+      return c.json({ detail: 'Action is required when specifying clip index' }, 400);
+    }
+    if (!/^\d{1,3}$/.test(rawIndex)) {
+      return c.json({ detail: 'Invalid clip index' }, 400);
+    }
+    const parsedIndex = Number.parseInt(rawIndex, 10);
+    if (parsedIndex < 0 || parsedIndex >= MAX_CLIP_COUNT) {
+      return c.json({ detail: 'Invalid clip index' }, 400);
+    }
+    validatedIndex = parsedIndex;
+  }
+
+  // Normalize cache key: origin + pathname + validated action + validated index only (ignores _t and unknown params)
   const reqUrl = new URL(c.req.url);
   const cacheUrl = new URL(reqUrl.pathname, reqUrl.origin);
   if (validatedAction) {
     cacheUrl.searchParams.set('action', validatedAction);
+  }
+  if (validatedIndex !== undefined) {
+    cacheUrl.searchParams.set('index', String(validatedIndex));
   }
   const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
 
@@ -735,10 +773,17 @@ voicepackRoutes.get('/:packId/preview', rateLimit({ bucket: 'preview', limit: 12
   const cached = await cache.match(cacheKey);
   if (cached) return mutableFromCached(cached);
 
-  const row = await c.env.DB.prepare('SELECT r2_key FROM packs WHERE id = ? AND published = 1')
+  const row = await c.env.DB.prepare('SELECT r2_key, clip_counts FROM packs WHERE id = ? AND published = 1')
     .bind(packId)
-    .first<{ r2_key: string }>();
+    .first<{ r2_key: string; clip_counts?: string }>();
   if (!row) return c.json({ detail: 'Not found' }, 404);
+
+  if (validatedAction && validatedIndex !== undefined) {
+    const clipCounts = parseClipCountsJson(row.clip_counts);
+    if (clipCounts && validatedIndex >= (clipCounts[validatedAction] ?? 0)) {
+      return c.json({ detail: 'No clips found' }, 404);
+    }
+  }
 
   const obj = await c.env.PACKS_BUCKET.get(row.r2_key);
   if (!obj) return c.json({ detail: 'Not found' }, 404);
@@ -754,7 +799,7 @@ voicepackRoutes.get('/:packId/preview', rateLimit({ bucket: 'preview', limit: 12
 
   let wavData: ArrayBuffer | null;
   try {
-    wavData = await extractRandomPreviewWav(zipBytes.buffer, validatedAction);
+    wavData = await extractRandomPreviewWav(zipBytes.buffer, validatedAction, validatedIndex);
   } catch {
     return c.json({ detail: 'Unable to extract preview clip' }, 422);
   }
@@ -811,9 +856,9 @@ voicepackRoutes.delete('/:packId', rateLimit({ bucket: 'delete', limit: 30, wind
     return c.json({ detail: 'Voice pack not found' }, 404);
   }
 
-  const row = await c.env.DB.prepare('SELECT steam_id, r2_key FROM packs WHERE id = ? AND published = 1')
+  const row = await c.env.DB.prepare('SELECT steam_id, r2_key, clip_counts FROM packs WHERE id = ? AND published = 1')
     .bind(packId)
-    .first<{ steam_id: string; r2_key: string }>();
+    .first<{ steam_id: string; r2_key: string; clip_counts?: string }>();
 
   if (!row) return c.json({ detail: 'Voice pack not found' }, 404);
   if (row.steam_id !== user.steam_id) {
@@ -826,15 +871,24 @@ voicepackRoutes.delete('/:packId', rateLimit({ bucket: 'delete', limit: 30, wind
   // Delete from R2
   await c.env.PACKS_BUCKET.delete(row.r2_key);
 
-  // Evict all normalized preview cache keys for this pack
+  // Evict all normalized preview cache keys for this pack (base, per-action, and indexed clips)
   const cache = caches.default;
   if (cache && typeof cache.delete === 'function') {
     const origin = new URL(c.req.url).origin;
     const previewBase = `${origin}/api/voicepacks/${packId}/preview`;
+    const clipCounts = parseClipCountsJson(row.clip_counts);
     const previewUrls = [
       previewBase,
       ...VALID_ACTIONS.map((action) => `${previewBase}?action=${action}`),
     ];
+    if (clipCounts) {
+      for (const action of VALID_ACTIONS) {
+        const count = clipCounts[action] ?? 0;
+        for (let i = 0; i < count; i++) {
+          previewUrls.push(`${previewBase}?action=${action}&index=${i}`);
+        }
+      }
+    }
     c.executionCtx.waitUntil(
       Promise.all(
         previewUrls.map((url) =>

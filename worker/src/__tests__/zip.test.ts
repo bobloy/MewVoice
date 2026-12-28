@@ -117,6 +117,40 @@ describe('zip helpers', () => {
     expect(await extractRandomPreviewWav(zipBuf, 'Sing')).toBeNull();
   });
 
+  it('extractRandomPreviewWav extracts clips deterministically in natural order when clipIndex is provided', async () => {
+    const wavs = Array.from({ length: 10 }, (_, idx) => ({
+      action: 'Normal',
+      index: idx + 1,
+      data: new Uint8Array([idx + 1, 10, 20, 30]).buffer,
+    }));
+    const zipBuf = await buildVoicePackZip(
+      'custom_prev_indexed',
+      {
+        name: 'Indexed',
+        author: 'A',
+        gender: 'male',
+        description: '',
+        pack_name: 'custom_prev_indexed',
+        build_id: '2',
+        clip_counts: { Normal: 10 },
+        created_at: '2026-12-21T00:00:00.000Z',
+        tool_version: MEWVOICE_TOOL_VERSION,
+      },
+      wavs,
+    );
+
+    const first = await extractRandomPreviewWav(zipBuf, 'Normal', 0);
+    const second = await extractRandomPreviewWav(zipBuf, 'Normal', 1);
+    const tenth = await extractRandomPreviewWav(zipBuf, 'Normal', 9);
+    expect(new Uint8Array(first!)).toEqual(new Uint8Array([1, 10, 20, 30]));
+    expect(new Uint8Array(second!)).toEqual(new Uint8Array([2, 10, 20, 30]));
+    expect(new Uint8Array(tenth!)).toEqual(new Uint8Array([10, 10, 20, 30]));
+
+    expect(await extractRandomPreviewWav(zipBuf, 'Normal', 10)).toBeNull();
+    expect(await extractRandomPreviewWav(zipBuf, 'Normal', -1)).toBeNull();
+    expect(await extractRandomPreviewWav(zipBuf, 'Normal', 1.5)).toBeNull();
+  });
+
   it('rejects ZIP archives exceeding MAX_ZIP_ENTRIES or MAX_PREVIEW_WAV_BYTES', async () => {
     const manyEntriesZip = new JSZip();
     for (let i = 0; i <= MAX_ZIP_ENTRIES; i++) {

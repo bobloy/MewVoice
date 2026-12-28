@@ -135,12 +135,14 @@ export async function buildVoicePackZip(
 }
 
 /**
- * Parse a ZIP archive ONCE, validate entry count, pick a random matching WAV,
+ * Parse a ZIP archive ONCE, validate entry count, pick a matching WAV
+ * (at a deterministic sorted index when clipIndex is provided, or randomly otherwise),
  * and decompress it with a strict uncompressed byte cap.
  */
 export async function extractRandomPreviewWav(
   zipData: ArrayBuffer,
   actionFilter?: string,
+  clipIndex?: number,
 ): Promise<ArrayBuffer | null> {
   if (zipData.byteLength > MAX_PACK_ZIP_BYTES) {
     throw new Error('ZIP exceeds maximum allowed size');
@@ -164,7 +166,18 @@ export async function extractRandomPreviewWav(
   }
 
   if (candidates.length === 0) return null;
-  const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+
+  let chosen: JSZip.JSZipObject;
+  if (clipIndex !== undefined) {
+    if (!Number.isInteger(clipIndex) || clipIndex < 0 || clipIndex >= candidates.length) {
+      return null;
+    }
+    candidates.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
+    chosen = candidates[clipIndex];
+  } else {
+    chosen = candidates[Math.floor(Math.random() * candidates.length)];
+  }
+
   return extractEntryBounded(chosen, MAX_PREVIEW_WAV_BYTES);
 }
 

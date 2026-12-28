@@ -49,6 +49,16 @@ describe('api client security contract', () => {
     expect(getPreviewUrl('id/1', 'Normal&foo=bar')).toBe(
       '/api/voicepacks/id%2F1/preview?action=Normal%26foo%3Dbar',
     );
+    expect(getPreviewUrl('id/1', 'Normal', 2)).toBe(
+      '/api/voicepacks/id%2F1/preview?action=Normal&index=2',
+    );
+    expect(getPreviewUrl('id/1', 'Normal', 0)).toBe(
+      '/api/voicepacks/id%2F1/preview?action=Normal&index=0',
+    );
+    // Invalid or action-less indices are omitted
+    expect(getPreviewUrl('id/1', undefined, 2)).toBe('/api/voicepacks/id%2F1/preview');
+    expect(getPreviewUrl('id/1', 'Normal', -1)).toBe('/api/voicepacks/id%2F1/preview?action=Normal');
+    expect(getPreviewUrl('id/1', 'Normal', 1.5)).toBe('/api/voicepacks/id%2F1/preview?action=Normal');
     expect(getPreviewUrl('id/1')).toBe('/api/voicepacks/id%2F1/preview');
   });
 
