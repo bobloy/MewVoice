@@ -12,12 +12,27 @@ describe('pack cursor', () => {
     expect(decodePackCursor(encodePackCursor(c), 'top')).toEqual(c);
   });
 
-  it('rejects malformed, mismatched-sort, or missing-score cursors', () => {
+  it('round-trips downloads cursor with downloads count', () => {
+    const c = {
+      sort: 'downloads' as const,
+      createdAt: '2026-12-21T00:00:00.000Z',
+      id: 'abc12345',
+      downloads: 128,
+    };
+    expect(decodePackCursor(encodePackCursor(c), 'downloads')).toEqual(c);
+  });
+
+  it('rejects malformed, mismatched-sort, or missing-metric cursors', () => {
     expect(decodePackCursor(null, 'newest')).toBeNull();
     expect(decodePackCursor('not-base64!!!', 'newest')).toBeNull();
     const newest = encodePackCursor({ sort: 'newest', createdAt: '2026-12-21T00:00:00.000Z', id: 'a' });
     expect(decodePackCursor(newest, 'top')).toBeNull();
+    expect(decodePackCursor(newest, 'downloads')).toBeNull();
     const noScore = btoa(JSON.stringify({ sort: 'top', createdAt: '2026-12-21T00:00:00.000Z', id: 'a' }));
     expect(decodePackCursor(noScore, 'top')).toBeNull();
+    const noDownloads = btoa(
+      JSON.stringify({ sort: 'downloads', createdAt: '2026-12-21T00:00:00.000Z', id: 'a' }),
+    );
+    expect(decodePackCursor(noDownloads, 'downloads')).toBeNull();
   });
 });

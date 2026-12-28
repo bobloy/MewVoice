@@ -33,8 +33,9 @@ export function LibraryToolbar({ filters, setFilters, total, isLoggedIn, userSte
         {/* Sort toggle */}
         <div className="flex rounded-lg border border-mew-border/50 overflow-hidden">
           <button
+            type="button"
             onClick={() => setFilters({ sort: 'newest' })}
-            className={`px-4 py-2 text-sm font-medium transition-colors ${
+            className={`flex-1 sm:flex-none whitespace-nowrap px-3 sm:px-4 py-2 text-sm font-medium transition-colors ${
               filters.sort === 'newest'
                 ? 'bg-mew-accent text-white'
                 : 'bg-mew-bg text-mew-muted hover:text-mew-text'
@@ -43,14 +44,26 @@ export function LibraryToolbar({ filters, setFilters, total, isLoggedIn, userSte
             Newest
           </button>
           <button
+            type="button"
             onClick={() => setFilters({ sort: 'top' })}
-            className={`px-4 py-2 text-sm font-medium transition-colors ${
+            className={`flex-1 sm:flex-none whitespace-nowrap px-3 sm:px-4 py-2 text-sm font-medium transition-colors ${
               filters.sort === 'top'
                 ? 'bg-mew-accent text-white'
                 : 'bg-mew-bg text-mew-muted hover:text-mew-text'
             }`}
           >
             Top Rated
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilters({ sort: 'downloads' })}
+            className={`flex-1 sm:flex-none whitespace-nowrap px-3 sm:px-4 py-2 text-sm font-medium transition-colors ${
+              filters.sort === 'downloads'
+                ? 'bg-mew-accent text-white'
+                : 'bg-mew-bg text-mew-muted hover:text-mew-text'
+            }`}
+          >
+            Most Downloads
           </button>
         </div>
       </div>

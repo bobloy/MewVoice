@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS packs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_packs_created_at ON packs(created_at);
+CREATE INDEX IF NOT EXISTS idx_packs_downloads ON packs(downloads);
 CREATE INDEX IF NOT EXISTS idx_packs_score ON packs(score);
 CREATE INDEX IF NOT EXISTS idx_packs_steam_id ON packs(steam_id);
 CREATE INDEX IF NOT EXISTS idx_packs_published ON packs(published);

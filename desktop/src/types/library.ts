@@ -12,7 +12,7 @@ export interface CommunityPackMeta {
 }
 
 export interface CommunityLibraryFilters {
-  sort: 'newest' | 'top';
+  sort: 'newest' | 'top' | 'downloads';
   q: string;
   gender: 'all' | 'male' | 'female';
 }

@@ -122,6 +122,14 @@ fn parse_sha256_header(value: Option<&str>) -> Result<String, String> {
     Ok(normalized)
 }
 
+fn normalize_remote_sort(sort: &str) -> &'static str {
+    match sort {
+        "top" => "top",
+        "downloads" => "downloads",
+        _ => "newest",
+    }
+}
+
 #[tauri::command]
 pub async fn list_remote_packs(
     sort: String,
@@ -131,7 +139,7 @@ pub async fn list_remote_packs(
     limit: u32,
     cursor: Option<String>,
 ) -> Result<String, String> {
-    let normalized_sort = if sort == "top" { "top" } else { "newest" };
+    let normalized_sort = normalize_remote_sort(&sort);
     let normalized_gender = match gender.as_str() {
         "male" => "male",
         "female" => "female",
@@ -349,6 +357,15 @@ mod tests {
             // Intentionally drop without calling flush_and_close to verify Windows-safe cleanup
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn normalize_remote_sort_allows_known_values_and_defaults_to_newest() {
+        assert_eq!(normalize_remote_sort("newest"), "newest");
+        assert_eq!(normalize_remote_sort("top"), "top");
+        assert_eq!(normalize_remote_sort("downloads"), "downloads");
+        assert_eq!(normalize_remote_sort("popular"), "newest");
+        assert_eq!(normalize_remote_sort(""), "newest");
     }
 
     #[test]

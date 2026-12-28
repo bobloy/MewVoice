@@ -3,7 +3,7 @@
  * Encoded as URL-safe base64 JSON so clients treat them as opaque tokens.
  */
 
-export type PackSort = 'newest' | 'top';
+export type PackSort = 'newest' | 'top' | 'downloads';
 
 export interface PackCursor {
   sort: PackSort;
@@ -11,6 +11,8 @@ export interface PackCursor {
   id: string;
   /** Present for the `top` sort. */
   score?: number;
+  /** Present for the `downloads` sort. */
+  downloads?: number;
 }
 
 function toBase64Url(input: string): string {
@@ -42,12 +44,16 @@ export function decodePackCursor(raw: string | undefined | null, expectedSort: P
     const parsed = JSON.parse(fromBase64Url(raw)) as Partial<PackCursor>;
     if (parsed.sort !== expectedSort) return null;
     if (typeof parsed.createdAt !== 'string' || typeof parsed.id !== 'string') return null;
-    if (expectedSort === 'top' && typeof parsed.score !== 'number') return null;
+    if (expectedSort === 'top' && (typeof parsed.score !== 'number' || !Number.isFinite(parsed.score))) return null;
+    if (expectedSort === 'downloads' && (typeof parsed.downloads !== 'number' || !Number.isFinite(parsed.downloads))) return null;
     return {
       sort: parsed.sort,
       createdAt: parsed.createdAt,
       id: parsed.id,
-      ...(typeof parsed.score === 'number' ? { score: parsed.score } : {}),
+      ...(typeof parsed.score === 'number' && Number.isFinite(parsed.score) ? { score: parsed.score } : {}),
+      ...(typeof parsed.downloads === 'number' && Number.isFinite(parsed.downloads)
+        ? { downloads: parsed.downloads }
+        : {}),
     };
   } catch {
     return null;

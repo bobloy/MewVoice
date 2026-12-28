@@ -293,6 +293,7 @@ export default function CommunityLibraryPanel({
         >
           <option value="newest">Newest</option>
           <option value="top">Top score</option>
+          <option value="downloads">Most downloads</option>
         </select>
       </div>
       </div>

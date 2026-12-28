@@ -109,12 +109,50 @@ function createMockEnv(overrides: Partial<Env> = {}) {
           rows = rows.filter((p) => p.steam_id === author);
         }
 
-        rows.sort((a, b) =>
-          b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id),
-        );
+        if (sql.includes('ORDER BY p.downloads DESC')) {
+          rows.sort(
+            (a, b) =>
+              b.downloads - a.downloads ||
+              b.created_at.localeCompare(a.created_at) ||
+              b.id.localeCompare(a.id),
+          );
+        } else if (sql.includes('ORDER BY p.score DESC')) {
+          rows.sort(
+            (a, b) =>
+              b.score - a.score ||
+              b.created_at.localeCompare(a.created_at) ||
+              b.id.localeCompare(a.id),
+          );
+        } else {
+          rows.sort((a, b) =>
+            b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id),
+          );
+        }
 
-        // Keyset cursor support for newest sort in tests
-        if (sql.includes('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))')) {
+        // Keyset cursor support for downloads, top, and newest sorts in tests
+        if (sql.includes('(p.downloads < ? OR (p.downloads = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))')) {
+          const cursorDownloads = Number(bound[idx]);
+          const cursorCreated = String(bound[idx + 2]);
+          const cursorId = String(bound[idx + 4]);
+          rows = rows.filter(
+            (p) =>
+              p.downloads < cursorDownloads ||
+              (p.downloads === cursorDownloads &&
+                (p.created_at < cursorCreated ||
+                  (p.created_at === cursorCreated && p.id < cursorId))),
+          );
+        } else if (sql.includes('(p.score < ? OR (p.score = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))')) {
+          const cursorScore = Number(bound[idx]);
+          const cursorCreated = String(bound[idx + 2]);
+          const cursorId = String(bound[idx + 4]);
+          rows = rows.filter(
+            (p) =>
+              p.score < cursorScore ||
+              (p.score === cursorScore &&
+                (p.created_at < cursorCreated ||
+                  (p.created_at === cursorCreated && p.id < cursorId))),
+          );
+        } else if (sql.includes('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))')) {
           const cursorCreated = String(bound[idx]);
           const cursorId = String(bound[idx + 2]);
           rows = rows.filter(
@@ -1735,5 +1773,75 @@ describe('worker HTTP routes integration', () => {
     expect(cacheStore.has(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=0`)).toBe(false);
     expect(cacheStore.has(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Normal&index=1`)).toBe(false);
     expect(cacheStore.has(`https://mewvoice.com/api/voicepacks/${built.id}/preview?action=Hit&index=0`)).toBe(false);
+  });
+
+  it('sorts by most downloads with keyset cursor pagination and distinct cache keys', async () => {
+    const { env, packs } = createMockEnv();
+    const { ctx, flush } = createMockCtx();
+
+    const makePublished = (id: string, name: string, downloads: number, createdAt: string) => {
+      packs.set(id, {
+        id,
+        name,
+        author: 'Tester',
+        gender: 'male',
+        description: '',
+        clip_counts: JSON.stringify({ Normal: 1 }),
+        created_at: createdAt,
+        downloads,
+        score: 1,
+        steam_id: '76561198000000001',
+        steam_name: 'Tester',
+        steam_avatar: null,
+        r2_key: `library/${id}.zip`,
+        published: 1,
+        claim_token_hash: null,
+      });
+    };
+
+    makePublished('pack-low', 'Low DL', 2, '2026-12-27T03:00:00.000Z');
+    makePublished('pack-mid-old', 'Mid Old', 10, '2026-12-27T01:00:00.000Z');
+    makePublished('pack-mid-new', 'Mid New', 10, '2026-12-27T02:00:00.000Z');
+    makePublished('pack-high', 'High DL', 50, '2026-12-27T00:00:00.000Z');
+
+    const page1Res = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?sort=downloads&limit=2', {
+        headers: { 'CF-Connecting-IP': '10.10.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      packs: { id: string; downloads: number }[];
+      total: number;
+      hasMore: boolean;
+      nextCursor: string | null;
+    };
+    expect(page1.total).toBe(4);
+    expect(page1.packs.map((p) => p.id)).toEqual(['pack-high', 'pack-mid-new']);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeTruthy();
+
+    await flush();
+    expect(cachePutKeys.some((k) => k.includes('sort=downloads'))).toBe(true);
+
+    const page2Res = await app.fetch(
+      new Request(
+        `https://mewvoice.com/api/voicepacks?sort=downloads&limit=2&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+        { headers: { 'CF-Connecting-IP': '10.10.0.1' } },
+      ),
+      env,
+      ctx,
+    );
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      packs: { id: string; downloads: number }[];
+      hasMore: boolean;
+      nextCursor: string | null;
+    };
+    expect(page2.packs.map((p) => p.id)).toEqual(['pack-mid-old', 'pack-low']);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextCursor).toBeNull();
   });
 });

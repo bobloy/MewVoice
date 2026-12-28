@@ -12,7 +12,7 @@ import {
 import { randomHex, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { getCurrentUser, requireUser } from './auth';
 import { rateLimit } from '../lib/rateLimit';
-import { encodePackCursor, decodePackCursor } from '../lib/cursor';
+import { encodePackCursor, decodePackCursor, type PackSort } from '../lib/cursor';
 
 export const voicepackRoutes = new Hono<{ Bindings: Env }>();
 
@@ -499,7 +499,8 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
   const offset = Math.max(0, parseInt(c.req.query('offset') || '0', 10) || 0);
   const limit = Math.min(100, Math.max(1, parseInt(c.req.query('limit') || '20', 10) || 20));
   const sortRaw = c.req.query('sort') || 'newest';
-  const sort = sortRaw === 'top' ? 'top' : 'newest';
+  const sort: PackSort =
+    sortRaw === 'top' ? 'top' : sortRaw === 'downloads' ? 'downloads' : 'newest';
   const cursorRaw = c.req.query('cursor');
   const cursor = decodePackCursor(cursorRaw, sort);
   const q = (c.req.query('q') || '').slice(0, 100);
@@ -557,9 +558,12 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
   }
 
   const whereClause = conditions.join(' AND ');
-  const orderClause = sort === 'top'
-    ? 'p.score DESC, p.created_at DESC, p.id DESC'
-    : 'p.created_at DESC, p.id DESC';
+  const orderClause =
+    sort === 'top'
+      ? 'p.score DESC, p.created_at DESC, p.id DESC'
+      : sort === 'downloads'
+        ? 'p.downloads DESC, p.created_at DESC, p.id DESC'
+        : 'p.created_at DESC, p.id DESC';
 
   // Count total matching (before the keyset condition so `total` stays stable across pages)
   const countResult = await c.env.DB.prepare(`SELECT COUNT(*) as total FROM packs p WHERE ${whereClause}`)
@@ -574,6 +578,15 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
     if (sort === 'top') {
       pageWhere += ' AND (p.score < ? OR (p.score = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))';
       pageParams.push(cursor.score as number, cursor.score as number, cursor.createdAt, cursor.createdAt, cursor.id);
+    } else if (sort === 'downloads') {
+      pageWhere += ' AND (p.downloads < ? OR (p.downloads = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))';
+      pageParams.push(
+        cursor.downloads as number,
+        cursor.downloads as number,
+        cursor.createdAt,
+        cursor.createdAt,
+        cursor.id,
+      );
     } else {
       pageWhere += ' AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))';
       pageParams.push(cursor.createdAt, cursor.createdAt, cursor.id);
@@ -606,6 +619,7 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
         createdAt: lastRow.created_at,
         id: lastRow.id,
         ...(sort === 'top' ? { score: lastRow.score } : {}),
+        ...(sort === 'downloads' ? { downloads: lastRow.downloads } : {}),
       })
     : null;
 
