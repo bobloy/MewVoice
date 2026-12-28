@@ -8,7 +8,6 @@ interface CommunityLibraryPanelProps {
   installedPackIds: string[];
   onInstallPack: (packId: string) => Promise<void>;
   onOpenSettings: () => void;
-  onOpenPlayground?: (pack: CommunityPackMeta) => void;
 }
 
 const PAGE_SIZE = 20;
@@ -25,7 +24,6 @@ export default function CommunityLibraryPanel({
   installedPackIds,
   onInstallPack,
   onOpenSettings,
-  onOpenPlayground,
 }: CommunityLibraryPanelProps) {
   const [filters, setFilters] = useState<CommunityLibraryFilters>(DEFAULT_FILTERS);
   const [packs, setPacks] = useState<CommunityPackMeta[]>([]);
@@ -345,35 +343,16 @@ export default function CommunityLibraryPanel({
                           by {pack.steamName || pack.author || 'Anonymous'}
                         </p>
                       </div>
-                      <div className="flex items-center gap-1.5 flex-shrink-0">
-                        {onOpenPlayground && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (audioRef.current) {
-                                audioRef.current.pause();
-                                audioRef.current = null;
-                              }
-                              setPlayingPackId(null);
-                              onOpenPlayground(pack);
-                            }}
-                            className="px-2 py-1 text-xs rounded border border-mew-highlight/50 text-mew-muted hover:text-mew-accent hover:bg-mew-highlight/20 transition-colors"
-                            title="Open this pack in the Cat Playground"
-                          >
-                            🐱 Test
-                          </button>
-                        )}
-                        <button
-                          onClick={() => handlePreview(pack.id)}
-                          className={`px-2 py-1 text-xs rounded border transition-colors ${
-                            isPlaying
-                              ? 'bg-mew-accent text-white border-mew-accent'
-                              : 'border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20'
-                          }`}
-                        >
-                          {isPlaying ? 'Stop' : 'Preview'}
-                        </button>
-                      </div>
+                      <button
+                        onClick={() => handlePreview(pack.id)}
+                        className={`px-2 py-1 text-xs rounded border transition-colors ${
+                          isPlaying
+                            ? 'bg-mew-accent text-white border-mew-accent'
+                            : 'border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20'
+                        }`}
+                      >
+                        {isPlaying ? 'Stop' : 'Preview'}
+                      </button>
                     </div>
 
                     {pack.description && (

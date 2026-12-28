@@ -17,7 +17,6 @@ interface InstalledPacksPanelProps {
   onUninstall: (packId: string) => void;
   onScan: () => void;
   onOpenSettings?: () => void;
-  onOpenPlayground?: (packId: string) => void;
   patchDirty: boolean;
 }
 
@@ -35,7 +34,6 @@ export default function InstalledPacksPanel({
   onUninstall,
   onScan,
   onOpenSettings,
-  onOpenPlayground,
   patchDirty,
 }: InstalledPacksPanelProps) {
   const [showOpenFallbackModal, setShowOpenFallbackModal] = useState(false);
@@ -277,14 +275,6 @@ export default function InstalledPacksPanel({
               pack={pack}
               isPlaying={playingPackId === pack.id}
               onPreview={() => handlePreview(pack)}
-              onOpenPlayground={
-                onOpenPlayground
-                  ? () => {
-                      stopPreview();
-                      onOpenPlayground(pack.id);
-                    }
-                  : undefined
-              }
               onToggle={() => onToggle(pack.id)}
               onSetFrequency={(f) => onSetFrequency(pack.id, f)}
               onUninstall={() => onUninstall(pack.id)}
@@ -339,7 +329,6 @@ function PackRow({
   pack,
   isPlaying,
   onPreview,
-  onOpenPlayground,
   onToggle,
   onSetFrequency,
   onUninstall,
@@ -347,7 +336,6 @@ function PackRow({
   pack: InstalledVoicePack;
   isPlaying: boolean;
   onPreview: () => void;
-  onOpenPlayground?: () => void;
   onToggle: () => void;
   onSetFrequency: (freq: number) => void;
   onUninstall: () => void;
@@ -410,31 +398,19 @@ function PackRow({
         </div>
       </div>
 
-      {/* Preview & Playground */}
+      {/* Preview local clip */}
       {!pack.isBasePack && (
-        <div className="flex items-center gap-1.5 flex-shrink-0 mt-1">
-          {onOpenPlayground && (
-            <button
-              type="button"
-              onClick={onOpenPlayground}
-              className="px-2 py-1 text-xs rounded border border-mew-highlight/50 text-mew-muted hover:text-mew-accent hover:bg-mew-highlight/20 transition-colors"
-              title="Open this pack in the Cat Playground"
-            >
-              🐱 Test
-            </button>
-          )}
-          <button
-            onClick={onPreview}
-            className={`px-2 py-1 text-xs rounded border transition-colors ${
-              isPlaying
-                ? 'bg-mew-accent text-white border-mew-accent'
-                : 'border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20'
-            }`}
-            title="Preview a clip from this pack"
-          >
-            {isPlaying ? 'Stop' : 'Preview'}
-          </button>
-        </div>
+        <button
+          onClick={onPreview}
+          className={`px-2 py-1 text-xs rounded border flex-shrink-0 mt-1 transition-colors ${
+            isPlaying
+              ? 'bg-mew-accent text-white border-mew-accent'
+              : 'border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20'
+          }`}
+          title="Preview a clip from this pack"
+        >
+          {isPlaying ? 'Stop' : 'Preview'}
+        </button>
       )}
 
       {/* Frequency */}

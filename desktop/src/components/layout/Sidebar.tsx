@@ -1,4 +1,4 @@
-type Panel = 'packs' | 'library' | 'playground' | 'base-packs' | 'registration' | 'settings';
+type Panel = 'packs' | 'library' | 'base-packs' | 'registration' | 'settings';
 
 interface SidebarProps {
   activePanel: Panel;
@@ -9,7 +9,6 @@ interface SidebarProps {
 const NAV_ITEMS: { id: Panel; label: string; icon: string }[] = [
   { id: 'packs', label: 'Installed Packs', icon: '\u{1F4E6}' },
   { id: 'library', label: 'Browse Library', icon: '\u{1F50D}' },
-  { id: 'playground', label: 'Cat Playground', icon: '\u{1F431}' },
   { id: 'base-packs', label: 'Base Game Voices', icon: '\u{1F3AE}' },
   { id: 'registration', label: 'Voice Patch', icon: '\u{1F3AF}' },
   { id: 'settings', label: 'Settings', icon: '\u{2699}\u{FE0F}' },

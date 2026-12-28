@@ -14,7 +14,6 @@ interface PackCardProps {
   /** Shared across all cards — the pack ID currently playing audio */
   playingPackId?: string | null;
   onPlayStateChange?: (packId: string | null) => void;
-  onOpenPlayground?: (pack: VoicePackMeta) => void;
 }
 
 export function PackCard({
@@ -26,7 +25,6 @@ export function PackCard({
   currentUserId,
   playingPackId,
   onPlayStateChange,
-  onOpenPlayground,
 }: PackCardProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -115,47 +113,27 @@ export function PackCard({
             </span>
           </div>
         </div>
-        {/* Quick preview & Cat Playground actions */}
-        <div className="ml-2 flex items-center gap-1.5 flex-shrink-0">
-          {onOpenPlayground && (
-            <button
-              type="button"
-              onClick={() => {
-                if (audioRef.current) {
-                  audioRef.current.pause();
-                  audioRef.current = null;
-                }
-                onPlayStateChange?.(null);
-                onOpenPlayground(pack);
-              }}
-              className="px-2.5 h-9 inline-flex items-center gap-1 rounded-full bg-mew-bg text-mew-muted hover:text-mew-accent hover:bg-mew-highlight/30 text-xs font-medium transition-colors"
-              title="Test all actions and singing in Cat Playground"
-            >
-              <span>🐱</span>
-              <span>Test</span>
-            </button>
+        {/* Preview button — top-right corner, minimal */}
+        <button
+          onClick={handlePreview}
+          className={`ml-2 w-9 h-9 flex items-center justify-center rounded-full transition-colors ${
+            isPlaying
+              ? 'bg-mew-accent text-white'
+              : 'bg-mew-bg text-mew-muted hover:text-mew-accent hover:bg-mew-highlight/30'
+          }`}
+          title={isPlaying ? 'Stop preview' : 'Play a random clip'}
+        >
+          {isPlaying ? (
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
+              <rect x="2" y="2" width="4" height="10" rx="1" />
+              <rect x="8" y="2" width="4" height="10" rx="1" />
+            </svg>
+          ) : (
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
+              <path d="M3 1.5v11l9-5.5z" />
+            </svg>
           )}
-          <button
-            onClick={handlePreview}
-            className={`w-9 h-9 flex items-center justify-center rounded-full transition-colors ${
-              isPlaying
-                ? 'bg-mew-accent text-white'
-                : 'bg-mew-bg text-mew-muted hover:text-mew-accent hover:bg-mew-highlight/30'
-            }`}
-            title={isPlaying ? 'Stop preview' : 'Play a random clip'}
-          >
-            {isPlaying ? (
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                <rect x="2" y="2" width="4" height="10" rx="1" />
-                <rect x="8" y="2" width="4" height="10" rx="1" />
-              </svg>
-            ) : (
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                <path d="M3 1.5v11l9-5.5z" />
-              </svg>
-            )}
-          </button>
-        </div>
+        </button>
       </div>
 
       {/* Description: always reserve space in grid (2-col), collapse in single-col */}

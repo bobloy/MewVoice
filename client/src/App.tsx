@@ -13,9 +13,6 @@ const LibraryBrowser = lazy(() =>
 const InstructionsPage = lazy(() =>
   import('@/components/instructions/InstructionsPage').then((m) => ({ default: m.InstructionsPage })),
 );
-const PlaygroundPage = lazy(() =>
-  import('@/components/playground/PlaygroundPage').then((m) => ({ default: m.PlaygroundPage })),
-);
 
 function App() {
   const { user, loading, login, logout } = useAuth();
@@ -82,9 +79,6 @@ function App() {
               <NavLink to="/browse" className={navLinkClass}>
                 Browse Packs
               </NavLink>
-              <NavLink to="/playground" className={navLinkClass}>
-                Playground
-              </NavLink>
               <NavLink to="/instructions" className={navLinkClass}>
                 Instructions
               </NavLink>
@@ -148,7 +142,6 @@ function App() {
             <Route path="/" element={<Navigate to="/create" replace />} />
             <Route path="/create" element={<PackBuilder />} />
             <Route path="/browse" element={<LibraryBrowser />} />
-            <Route path="/playground" element={<PlaygroundPage />} />
             <Route path="/instructions" element={<InstructionsPage />} />
             <Route path="*" element={<Navigate to="/create" replace />} />
           </Routes>
