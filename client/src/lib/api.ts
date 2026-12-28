@@ -102,6 +102,7 @@ export async function listVoicePacks(
   }
   params.set('limit', String(limit));
   if (filters.sort) params.set('sort', filters.sort);
+  if (filters.order === 'asc') params.set('order', 'asc');
   if (filters.q) params.set('q', filters.q);
   if (filters.gender && filters.gender !== 'all') params.set('gender', filters.gender);
   if (filters.minScore !== undefined) params.set('minScore', String(filters.minScore));

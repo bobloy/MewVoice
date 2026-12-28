@@ -111,27 +111,32 @@ function createMockEnv(overrides: Partial<Env> = {}) {
           rows = rows.filter((p) => p.steam_id === author);
         }
 
-        if (sql.includes('ORDER BY p.downloads DESC')) {
+        const isAsc = sql.includes('ORDER BY p.downloads ASC') || sql.includes('ORDER BY p.score ASC') || sql.includes('ORDER BY p.created_at ASC');
+        const dirSign = isAsc ? 1 : -1;
+
+        if (sql.includes('ORDER BY p.downloads')) {
           rows.sort(
             (a, b) =>
-              b.downloads - a.downloads ||
-              b.created_at.localeCompare(a.created_at) ||
-              b.id.localeCompare(a.id),
+              dirSign * (a.downloads - b.downloads) ||
+              dirSign * a.created_at.localeCompare(b.created_at) ||
+              dirSign * a.id.localeCompare(b.id),
           );
-        } else if (sql.includes('ORDER BY p.score DESC')) {
+        } else if (sql.includes('ORDER BY p.score')) {
           rows.sort(
             (a, b) =>
-              b.score - a.score ||
-              b.created_at.localeCompare(a.created_at) ||
-              b.id.localeCompare(a.id),
+              dirSign * (a.score - b.score) ||
+              dirSign * a.created_at.localeCompare(b.created_at) ||
+              dirSign * a.id.localeCompare(b.id),
           );
         } else {
-          rows.sort((a, b) =>
-            b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id),
+          rows.sort(
+            (a, b) =>
+              dirSign * a.created_at.localeCompare(b.created_at) ||
+              dirSign * a.id.localeCompare(b.id),
           );
         }
 
-        // Keyset cursor support for downloads, top, and newest sorts in tests
+        // Keyset cursor support for downloads, top, and newest sorts (DESC and ASC) in tests
         if (sql.includes('(p.downloads < ? OR (p.downloads = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))')) {
           const cursorDownloads = Number(bound[idx]);
           const cursorCreated = String(bound[idx + 2]);
@@ -142,6 +147,17 @@ function createMockEnv(overrides: Partial<Env> = {}) {
               (p.downloads === cursorDownloads &&
                 (p.created_at < cursorCreated ||
                   (p.created_at === cursorCreated && p.id < cursorId))),
+          );
+        } else if (sql.includes('(p.downloads > ? OR (p.downloads = ? AND (p.created_at > ? OR (p.created_at = ? AND p.id > ?))))')) {
+          const cursorDownloads = Number(bound[idx]);
+          const cursorCreated = String(bound[idx + 2]);
+          const cursorId = String(bound[idx + 4]);
+          rows = rows.filter(
+            (p) =>
+              p.downloads > cursorDownloads ||
+              (p.downloads === cursorDownloads &&
+                (p.created_at > cursorCreated ||
+                  (p.created_at === cursorCreated && p.id > cursorId))),
           );
         } else if (sql.includes('(p.score < ? OR (p.score = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))')) {
           const cursorScore = Number(bound[idx]);
@@ -154,6 +170,17 @@ function createMockEnv(overrides: Partial<Env> = {}) {
                 (p.created_at < cursorCreated ||
                   (p.created_at === cursorCreated && p.id < cursorId))),
           );
+        } else if (sql.includes('(p.score > ? OR (p.score = ? AND (p.created_at > ? OR (p.created_at = ? AND p.id > ?))))')) {
+          const cursorScore = Number(bound[idx]);
+          const cursorCreated = String(bound[idx + 2]);
+          const cursorId = String(bound[idx + 4]);
+          rows = rows.filter(
+            (p) =>
+              p.score > cursorScore ||
+              (p.score === cursorScore &&
+                (p.created_at > cursorCreated ||
+                  (p.created_at === cursorCreated && p.id > cursorId))),
+          );
         } else if (sql.includes('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))')) {
           const cursorCreated = String(bound[idx]);
           const cursorId = String(bound[idx + 2]);
@@ -161,6 +188,14 @@ function createMockEnv(overrides: Partial<Env> = {}) {
             (p) =>
               p.created_at < cursorCreated ||
               (p.created_at === cursorCreated && p.id < cursorId),
+          );
+        } else if (sql.includes('(p.created_at > ? OR (p.created_at = ? AND p.id > ?))')) {
+          const cursorCreated = String(bound[idx]);
+          const cursorId = String(bound[idx + 2]);
+          rows = rows.filter(
+            (p) =>
+              p.created_at > cursorCreated ||
+              (p.created_at === cursorCreated && p.id > cursorId),
           );
         }
 
@@ -1992,5 +2027,94 @@ describe('worker HTTP routes integration', () => {
     );
     expect(afterExpiry.status).toBe(200);
     expect(packs.get('dl-pack-1')?.downloads).toBe(3);
+  });
+
+  it('supports reverse sorting (order=asc) with keyset pagination and isolated cache keys for newest, top, and downloads', async () => {
+    const { env, packs } = createMockEnv();
+    const { ctx, flush } = createMockCtx();
+
+    const addPack = (id: string, createdAt: string, score: number, downloads: number) => {
+      packs.set(id, {
+        id,
+        name: id,
+        author: 'Tester',
+        gender: 'male',
+        description: '',
+        clip_counts: JSON.stringify({ Normal: 1 }),
+        created_at: createdAt,
+        downloads,
+        score,
+        steam_id: '76561198000000001',
+        steam_name: 'Tester',
+        steam_avatar: null,
+        r2_key: `library/${id}.zip`,
+        published: 1,
+        claim_token_hash: null,
+      });
+    };
+
+    addPack('p-oldest', '2026-12-27T01:00:00.000Z', 20, 100);
+    addPack('p-middle', '2026-12-27T02:00:00.000Z', 5, 10);
+    addPack('p-newest', '2026-12-27T03:00:00.000Z', 1, 50);
+
+    // 1. Reversed newest -> oldest first, paginated with cursor
+    const n1Res = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?sort=newest&order=asc&limit=2', {
+        headers: { 'CF-Connecting-IP': '10.11.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    const n1 = (await n1Res.json()) as { packs: { id: string }[]; nextCursor: string | null; hasMore: boolean };
+    expect(n1.packs.map((p) => p.id)).toEqual(['p-oldest', 'p-middle']);
+    expect(n1.hasMore).toBe(true);
+    await flush();
+    expect(cachePutKeys.some((k) => k.includes('sort=newest&order=asc'))).toBe(true);
+
+    const n2Res = await app.fetch(
+      new Request(
+        `https://mewvoice.com/api/voicepacks?sort=newest&order=asc&limit=2&cursor=${encodeURIComponent(n1.nextCursor!)}`,
+        { headers: { 'CF-Connecting-IP': '10.11.0.1' } },
+      ),
+      env,
+      ctx,
+    );
+    const n2 = (await n2Res.json()) as { packs: { id: string }[]; hasMore: boolean };
+    expect(n2.packs.map((p) => p.id)).toEqual(['p-newest']);
+    expect(n2.hasMore).toBe(false);
+
+    // 2. Reversed top -> lowest score first
+    const tRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?sort=top&order=asc&limit=10', {
+        headers: { 'CF-Connecting-IP': '10.11.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    const t = (await tRes.json()) as { packs: { id: string }[] };
+    expect(t.packs.map((p) => p.id)).toEqual(['p-newest', 'p-middle', 'p-oldest']);
+
+    // 3. Reversed downloads -> fewest downloads first, with cursor pagination
+    const d1Res = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?sort=downloads&order=asc&limit=2', {
+        headers: { 'CF-Connecting-IP': '10.11.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    const d1 = (await d1Res.json()) as { packs: { id: string }[]; nextCursor: string | null };
+    expect(d1.packs.map((p) => p.id)).toEqual(['p-middle', 'p-newest']);
+
+    const d2Res = await app.fetch(
+      new Request(
+        `https://mewvoice.com/api/voicepacks?sort=downloads&order=asc&limit=2&cursor=${encodeURIComponent(d1.nextCursor!)}`,
+        { headers: { 'CF-Connecting-IP': '10.11.0.1' } },
+      ),
+      env,
+      ctx,
+    );
+    const d2 = (await d2Res.json()) as { packs: { id: string }[]; hasMore: boolean };
+    expect(d2.packs.map((p) => p.id)).toEqual(['p-oldest']);
+    expect(d2.hasMore).toBe(false);
   });
 });

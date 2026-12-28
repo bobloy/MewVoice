@@ -1,4 +1,11 @@
 import { LibraryFilters } from '@/types/voicepack';
+import { toggleLibrarySort, type LibrarySort } from '@/lib/sortToggle';
+
+const SORT_OPTIONS: readonly { value: LibrarySort; label: string; reversedHint: string }[] = [
+  { value: 'newest', label: 'Newest', reversedHint: 'Oldest first' },
+  { value: 'top', label: 'Top Rated', reversedHint: 'Lowest rated first' },
+  { value: 'downloads', label: 'Most Downloads', reversedHint: 'Fewest downloads first' },
+];
 
 interface LibraryToolbarProps {
   filters: LibraryFilters;
@@ -30,41 +37,40 @@ export function LibraryToolbar({ filters, setFilters, total, isLoggedIn, userSte
           />
         </div>
 
-        {/* Sort toggle */}
+        {/* Sort toggle (clicking active sort reverses direction with olive highlight) */}
         <div className="flex rounded-lg border border-mew-border/50 overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setFilters({ sort: 'newest' })}
-            className={`flex-1 sm:flex-none whitespace-nowrap px-3 sm:px-4 py-2 text-sm font-medium transition-colors ${
-              filters.sort === 'newest'
+          {SORT_OPTIONS.map((option) => {
+            const isActive = filters.sort === option.value;
+            const isReversed = isActive && filters.order === 'asc';
+            const buttonClass = isReversed
+              ? 'bg-mew-highlight text-white'
+              : isActive
                 ? 'bg-mew-accent text-white'
-                : 'bg-mew-bg text-mew-muted hover:text-mew-text'
-            }`}
-          >
-            Newest
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilters({ sort: 'top' })}
-            className={`flex-1 sm:flex-none whitespace-nowrap px-3 sm:px-4 py-2 text-sm font-medium transition-colors ${
-              filters.sort === 'top'
-                ? 'bg-mew-accent text-white'
-                : 'bg-mew-bg text-mew-muted hover:text-mew-text'
-            }`}
-          >
-            Top Rated
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilters({ sort: 'downloads' })}
-            className={`flex-1 sm:flex-none whitespace-nowrap px-3 sm:px-4 py-2 text-sm font-medium transition-colors ${
-              filters.sort === 'downloads'
-                ? 'bg-mew-accent text-white'
-                : 'bg-mew-bg text-mew-muted hover:text-mew-text'
-            }`}
-          >
-            Most Downloads
-          </button>
+                : 'bg-mew-bg text-mew-muted hover:text-mew-text';
+            const title = isReversed
+              ? `${option.reversedHint} (click for ${option.label.toLowerCase()} first)`
+              : isActive
+                ? `${option.label} first (click to reverse)`
+                : `Sort by ${option.label.toLowerCase()}`;
+
+            return (
+              <button
+                key={option.value}
+                type="button"
+                onClick={() => setFilters(toggleLibrarySort(filters.sort, filters.order, option.value))}
+                aria-pressed={isActive}
+                title={title}
+                className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1 whitespace-nowrap px-3 sm:px-4 py-2 text-sm font-medium transition-colors cursor-pointer ${buttonClass}`}
+              >
+                <span>{option.label}</span>
+                {isActive && (
+                  <span className="text-xs leading-none" aria-hidden="true">
+                    {isReversed ? '↑' : '↓'}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       </div>
 

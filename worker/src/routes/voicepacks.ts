@@ -12,7 +12,7 @@ import {
 import { randomHex, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { getCurrentUser, requireUser } from './auth';
 import { rateLimit, getClientIp } from '../lib/rateLimit';
-import { encodePackCursor, decodePackCursor, type PackSort } from '../lib/cursor';
+import { encodePackCursor, decodePackCursor, type PackSort, type PackSortOrder } from '../lib/cursor';
 
 export const voicepackRoutes = new Hono<{ Bindings: Env }>();
 
@@ -502,8 +502,10 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
   const sortRaw = c.req.query('sort') || 'newest';
   const sort: PackSort =
     sortRaw === 'top' ? 'top' : sortRaw === 'downloads' ? 'downloads' : 'newest';
+  const orderRaw = c.req.query('order') || 'desc';
+  const order: PackSortOrder = orderRaw === 'asc' ? 'asc' : 'desc';
   const cursorRaw = c.req.query('cursor');
-  const cursor = decodePackCursor(cursorRaw, sort);
+  const cursor = decodePackCursor(cursorRaw, sort, order);
   const q = (c.req.query('q') || '').slice(0, 100);
   const genderRaw = c.req.query('gender') || 'all';
   const gender = ['male', 'female', 'all'].includes(genderRaw) ? genderRaw : 'all';
@@ -520,6 +522,7 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
   normalizedUrl.searchParams.set('offset', String(offset));
   normalizedUrl.searchParams.set('limit', String(limit));
   normalizedUrl.searchParams.set('sort', sort);
+  if (order === 'asc') normalizedUrl.searchParams.set('order', 'asc');
   if (cursor && cursorRaw) normalizedUrl.searchParams.set('cursor', cursorRaw);
   if (q) normalizedUrl.searchParams.set('q', q);
   normalizedUrl.searchParams.set('gender', gender);
@@ -559,12 +562,14 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
   }
 
   const whereClause = conditions.join(' AND ');
+  const dir = order === 'asc' ? 'ASC' : 'DESC';
+  const cmp = order === 'asc' ? '>' : '<';
   const orderClause =
     sort === 'top'
-      ? 'p.score DESC, p.created_at DESC, p.id DESC'
+      ? `p.score ${dir}, p.created_at ${dir}, p.id ${dir}`
       : sort === 'downloads'
-        ? 'p.downloads DESC, p.created_at DESC, p.id DESC'
-        : 'p.created_at DESC, p.id DESC';
+        ? `p.downloads ${dir}, p.created_at ${dir}, p.id ${dir}`
+        : `p.created_at ${dir}, p.id ${dir}`;
 
   // Count total matching (before the keyset condition so `total` stays stable across pages)
   const countResult = await c.env.DB.prepare(`SELECT COUNT(*) as total FROM packs p WHERE ${whereClause}`)
@@ -577,10 +582,10 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
   let pageWhere = whereClause;
   if (cursor) {
     if (sort === 'top') {
-      pageWhere += ' AND (p.score < ? OR (p.score = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))';
+      pageWhere += ` AND (p.score ${cmp} ? OR (p.score = ? AND (p.created_at ${cmp} ? OR (p.created_at = ? AND p.id ${cmp} ?))))`;
       pageParams.push(cursor.score as number, cursor.score as number, cursor.createdAt, cursor.createdAt, cursor.id);
     } else if (sort === 'downloads') {
-      pageWhere += ' AND (p.downloads < ? OR (p.downloads = ? AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))))';
+      pageWhere += ` AND (p.downloads ${cmp} ? OR (p.downloads = ? AND (p.created_at ${cmp} ? OR (p.created_at = ? AND p.id ${cmp} ?))))`;
       pageParams.push(
         cursor.downloads as number,
         cursor.downloads as number,
@@ -589,7 +594,7 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
         cursor.id,
       );
     } else {
-      pageWhere += ' AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))';
+      pageWhere += ` AND (p.created_at ${cmp} ? OR (p.created_at = ? AND p.id ${cmp} ?))`;
       pageParams.push(cursor.createdAt, cursor.createdAt, cursor.id);
     }
   }
@@ -617,6 +622,7 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
   const nextCursor = hasMoreRows && lastRow
     ? encodePackCursor({
         sort,
+        ...(order === 'asc' ? { order: 'asc' as const } : {}),
         createdAt: lastRow.created_at,
         id: lastRow.id,
         ...(sort === 'top' ? { score: lastRow.score } : {}),

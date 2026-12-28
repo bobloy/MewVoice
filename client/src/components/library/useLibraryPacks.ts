@@ -4,6 +4,7 @@ import { listVoicePacks, voteVoicePack } from '@/lib/api';
 
 const DEFAULT_FILTERS: LibraryFilters = {
   sort: 'newest',
+  order: 'desc',
   q: '',
   gender: 'all',
   minScore: 0,
@@ -37,6 +38,7 @@ export function useLibraryPacks() {
   // Keep latest non-search filters for q-only debounced fetches
   const nonSearchFiltersRef = useRef({
     sort: filters.sort,
+    order: filters.order,
     gender: filters.gender,
     minScore: filters.minScore,
     hasRecommended: filters.hasRecommended,
@@ -86,12 +88,13 @@ export function useLibraryPacks() {
   useEffect(() => {
     nonSearchFiltersRef.current = {
       sort: filters.sort,
+      order: filters.order,
       gender: filters.gender,
       minScore: filters.minScore,
       hasRecommended: filters.hasRecommended,
       author: filters.author,
     };
-  }, [filters.sort, filters.gender, filters.minScore, filters.hasRecommended, filters.author]);
+  }, [filters.sort, filters.order, filters.gender, filters.minScore, filters.hasRecommended, filters.author]);
 
   // Initial load + refetch when filters change (except q, which is debounced)
   useEffect(() => {
@@ -103,7 +106,7 @@ export function useLibraryPacks() {
       0,
       false,
     );
-  }, [fetchPacks, filters.sort, filters.gender, filters.minScore, filters.hasRecommended, filters.author]);
+  }, [fetchPacks, filters.sort, filters.order, filters.gender, filters.minScore, filters.hasRecommended, filters.author]);
 
   // Debounced search
   useEffect(() => {

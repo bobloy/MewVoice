@@ -3,6 +3,7 @@ import {
   logout,
   uploadVoicePack,
   publishVoicePack,
+  listVoicePacks,
   voteVoicePack,
   deleteVoicePack,
   getDownloadUrl,
@@ -153,5 +154,19 @@ describe('api client security contract', () => {
       credentials: 'include',
       headers: { 'X-Requested-With': 'fetch' },
     });
+  });
+
+  it('passes order=asc only when reversed in listVoicePacks', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ packs: [], total: 0, hasMore: false, nextCursor: null }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await listVoicePacks({ sort: 'downloads', order: 'desc' });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/voicepacks?offset=0&limit=20&sort=downloads');
+
+    await listVoicePacks({ sort: 'downloads', order: 'asc' });
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/voicepacks?offset=0&limit=20&sort=downloads&order=asc');
   });
 });

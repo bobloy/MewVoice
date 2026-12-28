@@ -138,6 +138,7 @@ export interface VoicePackMeta {
 /** Parameters for querying the voice pack library */
 export interface LibraryFilters {
   sort: 'newest' | 'top' | 'downloads';
+  order: 'desc' | 'asc';
   q: string;
   gender: 'all' | 'male' | 'female';
   minScore: number;
