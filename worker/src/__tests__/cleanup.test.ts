@@ -7,6 +7,7 @@ function mockEnv(initialRows: { id: string; r2_key: string; published?: number }
   const deletedIds: unknown[] = [];
   const sqlLog: string[] = [];
   let noncesPurged = false;
+  let downloadEventsPurged = false;
 
   const env = {
     DB: {
@@ -22,6 +23,10 @@ function mockEnv(initialRows: { id: string; r2_key: string; published?: number }
           run: async () => {
             if (sql.startsWith('DELETE FROM openid_nonces')) {
               noncesPurged = true;
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.startsWith('DELETE FROM download_events')) {
+              downloadEventsPurged = true;
               return { success: true, meta: { changes: 1 } };
             }
             if (sql.startsWith('DELETE FROM packs')) {
@@ -59,17 +64,19 @@ function mockEnv(initialRows: { id: string; r2_key: string; published?: number }
     deletedIds,
     sqlLog,
     isNoncesPurged: () => noncesPurged,
+    isDownloadEventsPurged: () => downloadEventsPurged,
   };
 }
 
 describe('cleanupExpiredBuilds', () => {
-  it('no-ops pack deletion when no expired builds exist, but still purges expired openid_nonces', async () => {
-    const { env, deletedKeys, deletedIds, isNoncesPurged } = mockEnv([]);
+  it('no-ops pack deletion when no expired builds exist, but still purges expired openid_nonces and download_events', async () => {
+    const { env, deletedKeys, deletedIds, isNoncesPurged, isDownloadEventsPurged } = mockEnv([]);
     const res = await cleanupExpiredBuilds(env);
     expect(res).toEqual({ deleted: 0 });
     expect(deletedKeys).toEqual([]);
     expect(deletedIds).toEqual([]);
     expect(isNoncesPurged()).toBe(true);
+    expect(isDownloadEventsPurged()).toBe(true);
   });
 
   it('deletes expired unpublished builds with AND published = 0 guard and loops batches', async () => {

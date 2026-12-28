@@ -11,7 +11,7 @@ import {
 } from '../lib/zip';
 import { randomHex, sha256Hex, timingSafeEqual } from '../lib/crypto';
 import { getCurrentUser, requireUser } from './auth';
-import { rateLimit } from '../lib/rateLimit';
+import { rateLimit, getClientIp } from '../lib/rateLimit';
 import { encodePackCursor, decodePackCursor, type PackSort } from '../lib/cursor';
 
 export const voicepackRoutes = new Hono<{ Bindings: Env }>();
@@ -19,6 +19,7 @@ export const voicepackRoutes = new Hono<{ Bindings: Env }>();
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_CLIP_COUNT = 100;
 const MAX_TOTAL_WAV_BYTES = 40 * 1024 * 1024; // 40 MB
+const DOWNLOAD_DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
 const SHA256_HEADER = 'X-MewVoice-SHA256';
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SAFE_PACK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -848,10 +849,37 @@ voicepackRoutes.get(
       .first<{ r2_key: string }>();
     if (!row) return c.json({ detail: 'Not found' }, 404);
 
-    const res = await servePackZipWithSha256(c, row.r2_key, packId);
+    const res = await servePackZipWithSha256(c, row.r2_key, packId, {
+      'Cache-Control': 'private, no-store',
+    });
     if (!res) return c.json({ detail: 'Not found' }, 404);
 
-    await c.env.DB.prepare('UPDATE packs SET downloads = downloads + 1 WHERE id = ?').bind(packId).run();
+    if (c.req.method === 'GET' && res.ok) {
+      const isHttpsOrigin = (c.env.SITE_ORIGIN || '').startsWith('https://');
+      const ip = getClientIp(c.req.raw.headers, isHttpsOrigin);
+      const clientHash = await sha256Hex(
+        new TextEncoder().encode(`download-dedupe-v1:${c.env.JWT_SECRET}:${ip}`),
+      );
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresIso = new Date(nowMs + DOWNLOAD_DEDUPE_WINDOW_MS).toISOString();
+
+      const counted = await c.env.DB.prepare(
+        `INSERT INTO download_events (pack_id, client_hash, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (pack_id, client_hash) DO UPDATE
+           SET expires_at = excluded.expires_at
+           WHERE download_events.expires_at <= ?
+         RETURNING 1 as counted`,
+      )
+        .bind(packId, clientHash, expiresIso, nowIso)
+        .first<{ counted: number }>();
+
+      if (counted?.counted === 1) {
+        await c.env.DB.prepare('UPDATE packs SET downloads = downloads + 1 WHERE id = ?').bind(packId).run();
+      }
+    }
+
     return res;
   },
 );

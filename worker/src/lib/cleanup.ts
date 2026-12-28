@@ -38,10 +38,15 @@ export async function cleanupExpiredBuilds(
     if (rows.length < batchLimit) break;
   }
 
-  // Always purge expired OpenID response nonces
+  // Always purge expired OpenID response nonces and download deduplication records
   await env.DB.prepare(
     `DELETE FROM openid_nonces WHERE expires_at <= datetime('now')`,
   ).run();
+  await env.DB.prepare(
+    `DELETE FROM download_events WHERE expires_at <= ?`,
+  )
+    .bind(new Date().toISOString())
+    .run();
 
   return { deleted: totalDeleted };
 }

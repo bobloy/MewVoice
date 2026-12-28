@@ -10,6 +10,7 @@ const TEST_SECRET = 'test-jwt-secret-key-for-routes-integration-12345';
 
 interface StoredObject {
   bytes: Uint8Array;
+  sizeOverride?: number;
   httpMetadata?: R2HTTPMetadata;
   customMetadata?: Record<string, string>;
 }
@@ -63,6 +64,7 @@ function createMockEnv(overrides: Partial<Env> = {}) {
   const packs = new Map<string, PackRow>();
   const votes = new Map<string, number>(); // `${packId}:${steamId}` -> vote
   const openidNonces = new Map<string, string>();
+  const downloadEvents = new Map<string, string>(); // `${packId}:${clientHash}` -> expiresAt
   const r2 = new Map<string, StoredObject>();
   const sqlQueries: Array<{ sql: string; bound: unknown[] }> = [];
   const r2Deletes: string[] = [];
@@ -232,6 +234,16 @@ function createMockEnv(overrides: Partial<Env> = {}) {
         const total = [...packs.values()].filter((p) => p.published === 1 && p.score >= minScore).length;
         return { total };
       }
+      if (sql.startsWith('INSERT INTO download_events')) {
+        const [packId, clientHash, expiresAt, nowIso] = bound.map(String);
+        const key = `${packId}:${clientHash}`;
+        const existingExpiry = downloadEvents.get(key);
+        if (existingExpiry === undefined || existingExpiry <= nowIso) {
+          downloadEvents.set(key, expiresAt);
+          return { counted: 1 };
+        }
+        return null;
+      }
       if (sql.startsWith('SELECT COALESCE(SUM(vote), 0) as score FROM votes')) {
         const packId = String(bound[0]);
         let score = 0;
@@ -385,7 +397,7 @@ function createMockEnv(overrides: Partial<Env> = {}) {
         const item = r2.get(key);
         if (!item) return null;
         return {
-          size: item.bytes.byteLength,
+          size: item.sizeOverride ?? item.bytes.byteLength,
           body: toReadableStream(item.bytes),
           arrayBuffer: async () => item.bytes.slice().buffer,
           httpMetadata: item.httpMetadata,
@@ -410,6 +422,7 @@ function createMockEnv(overrides: Partial<Env> = {}) {
     packs,
     votes,
     openidNonces,
+    downloadEvents,
     r2,
     sqlQueries,
     r2Deletes,
@@ -1843,5 +1856,141 @@ describe('worker HTTP routes integration', () => {
     expect(page2.packs.map((p) => p.id)).toEqual(['pack-mid-old', 'pack-low']);
     expect(page2.hasMore).toBe(false);
     expect(page2.nextCursor).toBeNull();
+  });
+
+  it('tracks downloads accurately: ignores HEAD and 500 errors, sets no-store, hashes IPs, and deduplicates per IP+pack for 24h', async () => {
+    const { env, packs, r2, downloadEvents } = createMockEnv();
+    const { ctx } = createMockCtx();
+
+    const zipBytes = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4]);
+    const zipSha = await sha256Hex(zipBytes.buffer);
+
+    const addPublishedPack = (id: string, opts: { oversizeLegacy?: boolean } = {}) => {
+      packs.set(id, {
+        id,
+        name: `Pack ${id}`,
+        author: 'Tester',
+        gender: 'male',
+        description: '',
+        clip_counts: JSON.stringify({ Normal: 1 }),
+        created_at: '2026-12-27T00:00:00.000Z',
+        downloads: 0,
+        score: 1,
+        steam_id: '76561198000000001',
+        steam_name: 'Tester',
+        steam_avatar: null,
+        r2_key: `library/${id}.zip`,
+        published: 1,
+        claim_token_hash: null,
+      });
+      r2.set(`library/${id}.zip`, {
+        bytes: zipBytes,
+        sizeOverride: opts.oversizeLegacy ? 60 * 1024 * 1024 : undefined,
+        httpMetadata: { contentType: 'application/zip' },
+        customMetadata: opts.oversizeLegacy ? undefined : { sha256: zipSha },
+      });
+    };
+
+    addPublishedPack('dl-pack-1');
+    addPublishedPack('dl-pack-2');
+    addPublishedPack('dl-oversize', { oversizeLegacy: true });
+
+    // 1. HEAD request returns 200 + headers without incrementing downloads
+    const headRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-pack-1/download-published', {
+        method: 'HEAD',
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      }),
+      env,
+      ctx,
+    );
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('X-MewVoice-SHA256')).toBe(zipSha);
+    expect(headRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(packs.get('dl-pack-1')?.downloads).toBe(0);
+    expect(downloadEvents.size).toBe(0);
+
+    // 2. 500 error (oversized legacy pack) does NOT increment downloads
+    const errRes = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-oversize/download-published', {
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      }),
+      env,
+      ctx,
+    );
+    expect(errRes.status).toBe(500);
+    expect(packs.get('dl-oversize')?.downloads).toBe(0);
+
+    // 3. First GET from IP A increments downloads (0 -> 1) and stores only a 64-hex hash
+    const firstGet = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-pack-1/download-published', {
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      }),
+      env,
+      ctx,
+    );
+    expect(firstGet.status).toBe(200);
+    expect(firstGet.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(packs.get('dl-pack-1')?.downloads).toBe(1);
+    const storedKeys = [...downloadEvents.keys()];
+    expect(storedKeys).toHaveLength(1);
+    expect(storedKeys[0]).not.toContain('198.51.100.10');
+    expect(storedKeys[0]).toMatch(/^dl-pack-1:[0-9a-f]{64}$/);
+
+    // 4. Repeat GET from same IP within 24h returns ZIP but does NOT increment
+    const repeatGet = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-pack-1/download-published', {
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      }),
+      env,
+      ctx,
+    );
+    expect(repeatGet.status).toBe(200);
+    expect((await repeatGet.arrayBuffer()).byteLength).toBe(zipBytes.byteLength);
+    expect(packs.get('dl-pack-1')?.downloads).toBe(1);
+
+    // 5. Same IP downloading a DIFFERENT pack still counts independently
+    const otherPackGet = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-pack-2/download-published', {
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      }),
+      env,
+      ctx,
+    );
+    expect(otherPackGet.status).toBe(200);
+    expect(packs.get('dl-pack-2')?.downloads).toBe(1);
+
+    // 6. Different IP (IPv6) increments once, and second address in same /64 deduplicates
+    const v6a = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-pack-1/download-published', {
+        headers: { 'CF-Connecting-IP': '2001:db8:abcd:1234::1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(v6a.status).toBe(200);
+    expect(packs.get('dl-pack-1')?.downloads).toBe(2);
+
+    const v6b = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-pack-1/download-published', {
+        headers: { 'CF-Connecting-IP': '2001:db8:abcd:1234::9999' },
+      }),
+      env,
+      ctx,
+    );
+    expect(v6b.status).toBe(200);
+    expect(packs.get('dl-pack-1')?.downloads).toBe(2);
+
+    // 7. After the 24h dedupe window expires, IP A counts again (2 -> 3)
+    downloadEvents.set(storedKeys[0], new Date(Date.now() - 1000).toISOString());
+    const afterExpiry = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks/dl-pack-1/download-published', {
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      }),
+      env,
+      ctx,
+    );
+    expect(afterExpiry.status).toBe(200);
+    expect(packs.get('dl-pack-1')?.downloads).toBe(3);
   });
 });

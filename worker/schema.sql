@@ -40,3 +40,13 @@ CREATE TABLE IF NOT EXISTS openid_nonces (
 );
 
 CREATE INDEX IF NOT EXISTS idx_openid_nonces_expires_at ON openid_nonces(expires_at);
+
+CREATE TABLE IF NOT EXISTS download_events (
+  pack_id TEXT NOT NULL,
+  client_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (pack_id, client_hash),
+  FOREIGN KEY (pack_id) REFERENCES packs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_download_events_expires_at ON download_events(expires_at);

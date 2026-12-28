@@ -123,7 +123,7 @@ export function normalizeClientIp(rawIp: string): string {
   return `${groups[0].toString(16)}:${groups[1].toString(16)}:${groups[2].toString(16)}:${groups[3].toString(16)}::/64`;
 }
 
-function clientIp(headers: { get(name: string): string | null }, isHttpsOrigin: boolean): string {
+export function getClientIp(headers: { get(name: string): string | null }, isHttpsOrigin: boolean): string {
   const cf = headers.get('CF-Connecting-IP');
   if (cf) return normalizeClientIp(cf);
   // In production HTTPS behind Cloudflare, ignore spoofable X-Forwarded-For
@@ -164,7 +164,7 @@ export function rateLimit(options: RateLimitOptions): MiddlewareHandler {
     const now = Date.now();
     const siteOrigin = (c.env as { SITE_ORIGIN?: string } | undefined)?.SITE_ORIGIN ?? '';
     const isHttpsOrigin = siteOrigin.startsWith('https://');
-    const key = `${bucket}:${clientIp(c.req.raw.headers, isHttpsOrigin)}`;
+    const key = `${bucket}:${getClientIp(c.req.raw.headers, isHttpsOrigin)}`;
 
     let entry = entries.get(key);
     if (!entry || entry.resetAt <= now) {
