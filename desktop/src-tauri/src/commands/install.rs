@@ -1,6 +1,6 @@
 use crate::commands::security::{
-    ensure_real_dir, is_windows_reserved_name, read_bounded, validate_mod_root,
-    validate_safe_folder_name,
+    atomic_write_new_temp, ensure_real_dir, is_windows_reserved_name, read_bounded,
+    validate_mod_root, validate_safe_folder_name,
 };
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -477,6 +477,31 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     // when auto-sync hasn't written a patch yet.
     crate::commands::catgen::ensure_mod_metadata(&mewvoice_dir)?;
 
+    // Persist normalized metadata_<folder_name>.json so Rescan Folder preserves
+    // display name, author, gender, and description across clean state or reinstalls.
+    let meta_dest = mewvoice_dir.join(format!("metadata_{folder_name}.json"));
+    match fs::symlink_metadata(&meta_dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err("Refusing to overwrite unsafe metadata file destination".to_string());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect metadata file destination: {e}")),
+    }
+    let persisted_meta = serde_json::json!({
+        "name": pack_name,
+        "author": author,
+        "gender": gender,
+        "description": description,
+        "pack_name": folder_name,
+        "clip_counts": clip_counts,
+        "tool_version": pack_tool_version,
+    });
+    let persisted_bytes = serde_json::to_vec_pretty(&persisted_meta)
+        .map_err(|e| format!("Failed to serialize pack metadata: {e}"))?;
+    atomic_write_new_temp(&mewvoice_dir, &meta_dest, &persisted_bytes)?;
+
     let voice_set_id = folder_name.clone();
 
     // Build result JSON matching InstalledVoicePack interface
@@ -577,6 +602,29 @@ pub fn uninstall_pack(mod_root: String, folder_name: String) -> Result<(), Strin
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(format!("Failed to inspect .gon file: {e}")),
+    }
+
+    // Remove persisted metadata_<folder_name>.json if present
+    let canonical_mewvoice = fs::canonicalize(&mewvoice_dir)
+        .map_err(|e| format!("Failed to resolve MewVoice directory: {e}"))?;
+    let meta_file = mewvoice_dir.join(format!("metadata_{}.json", folder_name));
+    match fs::symlink_metadata(&meta_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to remove symlinked metadata file".to_string());
+            }
+            if meta.is_file() {
+                let canonical_meta = fs::canonicalize(&meta_file)
+                    .map_err(|e| format!("Failed to resolve metadata file: {e}"))?;
+                if !canonical_meta.starts_with(&canonical_mewvoice) {
+                    return Err("Metadata file escapes MewVoice directory".to_string());
+                }
+                fs::remove_file(&meta_file)
+                    .map_err(|e| format!("Failed to remove metadata file: {e}"))?;
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect metadata file: {e}")),
     }
 
     log::info!("Uninstalled voice pack: {}", folder_name);
@@ -963,7 +1011,22 @@ mod tests {
             .join("MewVoice/audio/voices/custom_test_cat_12345678.gon")
             .exists());
         assert!(root.join("MewVoice/modinfo.gon").exists());
+        assert!(root
+            .join("MewVoice/metadata_custom_test_cat_12345678.json")
+            .exists());
         assert_no_staging_leftovers(&root);
+
+        // Rescan recovers display name, author, gender, and description from persisted metadata
+        let scanned_json = crate::commands::scan::scan_installed_packs(
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let scanned: Vec<serde_json::Value> = serde_json::from_str(&scanned_json).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0]["name"], "Test Cat");
+        assert_eq!(scanned[0]["author"], "Tester");
+        assert_eq!(scanned[0]["gender"], "female");
+        assert_eq!(scanned[0]["description"], "Round-trip pack");
 
         // Reinstall overwrites existing pack cleanly
         write_test_zip(
@@ -1002,6 +1065,9 @@ mod tests {
             .exists());
         assert!(!root
             .join("MewVoice/audio/voices/custom_test_cat_12345678.gon")
+            .exists());
+        assert!(!root
+            .join("MewVoice/metadata_custom_test_cat_12345678.json")
             .exists());
 
         fs::remove_dir_all(&root).ok();

@@ -1,10 +1,9 @@
 use crate::commands::security::validate_mod_root;
 use std::path::PathBuf;
 
-#[cfg(target_os = "windows")]
 const MAX_VDF_BYTES: u64 = 512 * 1024;
 
-/// Validate that a path looks like a Mewtator mods directory.
+/// Validate that a path looks like a Mewtator or Mewgenics v1.2+ mods directory.
 #[tauri::command]
 pub fn validate_mod_path(path: String) -> Result<bool, String> {
     let Ok(p) = validate_mod_root(&path) else {
@@ -13,18 +12,18 @@ pub fn validate_mod_path(path: String) -> Result<bool, String> {
 
     // Check if it looks like a mods directory:
     // Either the directory itself is named "mods" or it contains
-    // subdirectories that look like mod folders (have description.json)
+    // subdirectories that look like mod folders (description.json or v1.2+ modinfo.gon)
     let dir_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if dir_name.eq_ignore_ascii_case("mods") {
         return Ok(true);
     }
 
-    // Check for description.json in any subdirectory (mod folder pattern)
     if let Ok(entries) = std::fs::read_dir(&p) {
         for entry in entries.flatten() {
             if entry.path().is_dir() {
-                let meta = entry.path().join("description.json");
-                if meta.exists() {
+                if entry.path().join("description.json").exists()
+                    || entry.path().join("modinfo.gon").exists()
+                {
                     return Ok(true);
                 }
             }
@@ -45,6 +44,9 @@ pub fn detect_mod_paths() -> Vec<String> {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             candidates.push(PathBuf::from(local).join("Mewtator").join("mods"));
         }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            candidates.push(PathBuf::from(roaming).join("Mewtator").join("mods"));
+        }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let p = PathBuf::from(profile);
             candidates.push(p.join("Documents").join("Mewtator").join("mods"));
@@ -53,15 +55,22 @@ pub fn detect_mod_paths() -> Vec<String> {
         candidates.push(PathBuf::from(
             r"C:\Program Files (x86)\Steam\steamapps\common\Mewgenics\mods",
         ));
-        let vdf = PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf");
-        if let Some(text) = read_vdf_bounded(&vdf) {
-            for lib in parse_steam_library_paths(&text) {
-                candidates.push(
-                    lib.join("steamapps")
-                        .join("common")
-                        .join("Mewgenics")
-                        .join("mods"),
-                );
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Steam\steamapps\common\Mewgenics\mods",
+        ));
+        for vdf in [
+            PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf"),
+            PathBuf::from(r"C:\Program Files\Steam\steamapps\libraryfolders.vdf"),
+        ] {
+            if let Some(text) = read_vdf_bounded(&vdf) {
+                for lib in parse_steam_library_paths(&text) {
+                    candidates.push(
+                        lib.join("steamapps")
+                            .join("common")
+                            .join("Mewgenics")
+                            .join("mods"),
+                    );
+                }
             }
         }
     }
@@ -71,11 +80,29 @@ pub fn detect_mod_paths() -> Vec<String> {
         if let Some(home) = std::env::var_os("HOME") {
             let h = PathBuf::from(home);
             candidates.push(h.join(".local/share/Steam/steamapps/common/Mewgenics/mods"));
+            candidates.push(h.join(".steam/steam/steamapps/common/Mewgenics/mods"));
             candidates.push(
                 h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Mewgenics/mods"),
             );
             candidates.push(h.join("Mewtator/mods"));
             candidates.push(h.join("Documents/Mewtator/mods"));
+
+            for vdf in [
+                h.join(".local/share/Steam/steamapps/libraryfolders.vdf"),
+                h.join(".steam/steam/steamapps/libraryfolders.vdf"),
+                h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf"),
+            ] {
+                if let Some(text) = read_vdf_bounded(&vdf) {
+                    for lib in parse_posix_steam_library_paths(&text) {
+                        candidates.push(
+                            lib.join("steamapps")
+                                .join("common")
+                                .join("Mewgenics")
+                                .join("mods"),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -94,7 +121,6 @@ pub fn detect_mod_paths() -> Vec<String> {
     found
 }
 
-#[cfg(target_os = "windows")]
 fn read_vdf_bounded(path: &std::path::Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -103,6 +129,35 @@ fn read_vdf_bounded(path: &std::path::Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let bytes = crate::commands::security::read_bounded(file, MAX_VDF_BYTES, "libraryfolders.vdf").ok()?;
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn is_safe_posix_library_path(val: &str) -> bool {
+    if val.is_empty() || val.contains('\0') || !val.starts_with('/') || val.starts_with("//") {
+        return false;
+    }
+    if val.contains('\\') {
+        return false;
+    }
+    if val.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn parse_posix_steam_library_paths(vdf: &str) -> Vec<PathBuf> {
+    let mut libs = Vec::new();
+    for line in vdf.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"path\"") {
+            let val = rest.trim().trim_matches('"');
+            if is_safe_posix_library_path(val) {
+                libs.push(PathBuf::from(val));
+            }
+        }
+    }
+    libs
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -199,6 +254,43 @@ mod tests {
             vec![
                 PathBuf::from(r"C:\Program Files (x86)\Steam"),
                 PathBuf::from(r"D:\SteamLibrary"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_posix_steam_library_paths_accepts_steam_deck_and_rejects_traversal() {
+        let vdf = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path"		"/home/deck/.local/share/Steam"
+    }
+    "1"
+    {
+        "path"		"/run/media/mmcblk0p1"
+    }
+    "2"
+    {
+        "path"		"//network/share"
+    }
+    "3"
+    {
+        "path"		"/home/deck/../etc"
+    }
+    "4"
+    {
+        "path"		"relative/steam"
+    }
+}
+"#;
+        let libs = parse_posix_steam_library_paths(vdf);
+        assert_eq!(
+            libs,
+            vec![
+                PathBuf::from("/home/deck/.local/share/Steam"),
+                PathBuf::from("/run/media/mmcblk0p1"),
             ]
         );
     }

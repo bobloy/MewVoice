@@ -31,6 +31,12 @@ describe('commands', () => {
 
   it('validates packId in getCommunityPreviewUrl and installPublishedPack', async () => {
     expect(getCommunityPreviewUrl('pack_123-abc')).toBe('/api/voicepacks/pack_123-abc/preview');
+    expect(getCommunityPreviewUrl('pack_123-abc', 'Normal', 2)).toBe(
+      '/api/voicepacks/pack_123-abc/preview?action=Normal&index=2',
+    );
+    expect(getCommunityPreviewUrl('pack_123-abc', 'Hit')).toBe(
+      '/api/voicepacks/pack_123-abc/preview?action=Hit',
+    );
 
     for (const badId of ['', '../evil', 'pack/sub', 'pack?foo=bar', 'pack#frag', 'a'.repeat(129)]) {
       expect(() => getCommunityPreviewUrl(badId)).toThrow(/Invalid pack ID/i);

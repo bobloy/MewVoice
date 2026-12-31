@@ -1,8 +1,8 @@
 # MewVoice Voice Pack Specification
 
 **Spec Version:** 1.0  
-**MewVoice Release:** v0.4.0  
-**Compatible Game Versions:** Mewgenics 1.0, 1.1, 1.2+ (via Mewtator)
+**MewVoice Release:** v0.4.1  
+**Compatible Game Versions:** Mewgenics 1.0, 1.1, and 1.2+ (via Mewtator or native `-modpaths`)
 
 This document covers the voice pack folder layout, audio requirements, metadata files,
 patch merging, and download checksums.
@@ -17,6 +17,7 @@ MewVoice Desktop manages a single Mewtator mod subfolder at `<mod_root>/MewVoice
 <mod_root>/MewVoice/
 ├── description.json              # Mewtator mod metadata
 ├── modinfo.gon                   # Required by Mewgenics 1.2+
+├── metadata_<pack_id>.json       # Persisted per-pack metadata for rescans
 ├── data/
 │   └── catgen.gon.patch          # Merged voice registrations (marker-managed)
 └── audio/
@@ -133,6 +134,8 @@ voice_sets.append {
 ## 6. Compatibility & Integrity
 
 - **Download integrity:** The Worker computes a SHA-256 hex digest when building each ZIP, stores it in R2 custom metadata, and returns it via the `X-MewVoice-SHA256` response header (exposed in CORS). MewVoice Desktop streams downloads and verifies the digest before installing.
+- **Download counting:** `GET /api/voicepacks/:packId/download-published` counts only successful `GET` responses (`HEAD` and non-2xx responses are ignored), sets `Cache-Control: private, no-store`, and deduplicates downloads per hashed client IP and pack over a 24-hour window in D1 (`download_events`).
+- **Preview clips:** `GET /api/voicepacks/:packId/preview` returns a WAV preview clip and accepts optional `?action=<Action>` and bounded `?index=<N>` parameters so clients can play random or category-specific clips with cacheable per-clip keys.
 - **Version compatibility:** Desktop compares `metadata_<pack_id>.json`'s `tool_version` against its own version: newer major versions are refused; newer minor versions warn and allow install.
-- **Pagination:** `GET /api/voicepacks` supports opaque keyset cursors (`?cursor=<token>`) with `nextCursor` returned in responses while retaining `?offset=` backward compatibility.
-- **Expired build cleanup:** Unpublished builds are served for 7 days and purged daily from both R2 and D1 via Worker cron (`0 4 * * *`).
+- **Sorting & pagination:** `GET /api/voicepacks` supports `sort=newest|top|downloads`, `order=desc|asc`, `hasRecommended=true` (SQL-pushed for accurate totals and page sizes), and opaque keyset cursors (`?cursor=<token>` with `nextCursor`) while retaining `?offset=` backward compatibility.
+- **Expired build cleanup:** Unpublished builds are served for 7 days and purged daily from both R2 and D1 via Worker cron (`0 4 * * *`), alongside expired OpenID replay nonces and expired download deduplication rows.

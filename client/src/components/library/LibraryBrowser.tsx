@@ -26,6 +26,7 @@ export function LibraryBrowser() {
 
   // Audio preview — only one card plays at a time
   const [playingPackId, setPlayingPackId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Infinite scroll sentinel
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -57,11 +58,16 @@ export function LibraryBrowser() {
 
   const handleDelete = useCallback(
     async (packId: string) => {
+      setDeleteError(null);
       try {
         await deleteVoicePack(packId);
         removePack(packId);
-      } catch {
-        // Error is shown by the card's own state
+      } catch (err) {
+        setDeleteError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Failed to delete voice pack. Please try again.',
+        );
       }
     },
     [removePack],
@@ -101,6 +107,23 @@ export function LibraryBrowser() {
         isLoggedIn={!!user}
         userSteamId={user?.steamId}
       />
+
+      {deleteError && (
+        <div
+          role="alert"
+          className="mb-4 flex items-center justify-between gap-4 rounded-xl border border-red-800/50 bg-red-950/40 px-4 py-3 text-sm text-red-200"
+        >
+          <span>{deleteError}</span>
+          <button
+            type="button"
+            onClick={() => setDeleteError(null)}
+            aria-label="Dismiss delete error"
+            className="text-red-300 hover:text-white transition-colors px-1"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Content area with refreshing overlay */}
       <div className="relative">

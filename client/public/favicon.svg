@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="MewVoice">
+  <rect width="64" height="64" rx="14" fill="#1C1917"/>
+  <path d="M16 26L19 12L29 20H35L45 12L48 26C50.5 30 51.5 35.5 50 41C48 48 41 52 32 52C23 52 16 48 14 41C12.5 35.5 13.5 30 16 26Z" fill="#302B28" stroke="#E8E0D4" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M21 17L24 22H19.5Z" fill="#C47A4A"/>
+  <path d="M43 17L44.5 22H40Z" fill="#C47A4A"/>
+  <line x1="23" y1="33" x2="23" y2="39" stroke="#C47A4A" stroke-width="3" stroke-linecap="round"/>
+  <line x1="29" y1="29" x2="29" y2="43" stroke="#E8E0D4" stroke-width="3" stroke-linecap="round"/>
+  <line x1="35" y1="29" x2="35" y2="43" stroke="#E8E0D4" stroke-width="3" stroke-linecap="round"/>
+  <line x1="41" y1="33" x2="41" y2="39" stroke="#C47A4A" stroke-width="3" stroke-linecap="round"/>
+</svg>

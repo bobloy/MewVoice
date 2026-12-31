@@ -144,6 +144,7 @@ function buildLibraryQuery(
   }
   params.set('limit', String(limit));
   params.set('sort', filters.sort);
+  if (filters.order === 'asc') params.set('order', 'asc');
   if (filters.q) params.set('q', filters.q);
   if (filters.gender !== 'all') params.set('gender', filters.gender);
   return params.toString();
@@ -158,6 +159,7 @@ export async function listCommunityPacks(
   if (isTauri()) {
     const json = await tauriInvoke<string>('list_remote_packs', {
       sort: filters.sort,
+      order: filters.order ?? 'desc',
       q: filters.q,
       gender: filters.gender,
       offset,
@@ -182,10 +184,22 @@ function assertValidPackId(packId: string): string {
   return packId;
 }
 
-export function getCommunityPreviewUrl(packId: string): string {
+export function getCommunityPreviewUrl(
+  packId: string,
+  action?: string,
+  clipIndex?: number,
+): string {
   const validPackId = assertValidPackId(packId);
   const apiBase = isTauri() ? REMOTE_API_BASE : WEB_API_BASE;
-  return `${apiBase}/voicepacks/${encodeURIComponent(validPackId)}/preview`;
+  const params = new URLSearchParams();
+  if (action) {
+    params.set('action', action);
+    if (typeof clipIndex === 'number' && Number.isInteger(clipIndex) && clipIndex >= 0) {
+      params.set('index', String(clipIndex));
+    }
+  }
+  const qs = params.toString();
+  return `${apiBase}/voicepacks/${encodeURIComponent(validPackId)}/preview${qs ? `?${qs}` : ''}`;
 }
 
 export async function installPublishedPack(packId: string, modRoot: string): Promise<InstalledVoicePack> {

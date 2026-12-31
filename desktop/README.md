@@ -1,73 +1,37 @@
-# React + TypeScript + Vite
+# MewVoice Desktop
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Native Tauri v2 desktop companion app for [MewVoice](https://mewvoice.com) (Windows and Linux / Steam Deck).
 
-Currently, two official plugins are available:
+## Features
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+- **One-click Community Library:** Browse, search, reverse-sort (`Newest`, `Top Rated`, `Most Downloads`), preview random clips, and install published packs with streaming SHA-256 verification.
+- **Local pack management:** Import voice pack ZIPs, preview local clips, adjust spawn weights, mute base game voices, and save/switch loadout profiles.
+- **Non-destructive `catgen.gon.patch` merging:** Updates only the `// BEGIN MEWVOICE MANAGED` block so custom user edits are preserved.
+- **Mewgenics `v1.0`, `v1.1`, and `v1.2+` support:** Auto-detects Mewtator and Steam library mod paths (including secondary Steam libraries on Windows and Linux / Steam Deck) and generates `description.json` and `modinfo.gon` (`requires_version [1.0 1.1 1.2]`) automatically without overwriting custom files.
 
-## React Compiler
+## Development
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### Prerequisites
 
-## Expanding the ESLint configuration
+- Node.js 22+
+- [Rust + Tauri v2 prerequisites](https://tauri.app/start/prerequisites/)
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+### Commands
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+npm ci
+npm run dev       # launch Tauri desktop app in dev mode
+npm run dev:web   # browser-only UI preview (mocked Tauri commands)
+npm run lint      # ESLint
+npm test          # Vitest frontend suite
+npm run build:web # TypeScript check + Vite web bundle
+cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+## Troubleshooting
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
+- **Blank white window on Linux (Wayland / Bazzite / NVIDIA):**
+  MewVoice automatically sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Linux unless overridden. If the window is still blank, run:
+  ```bash
+  WEBKIT_DISABLE_COMPOSITING_MODE=1 mewvoice
+  ```

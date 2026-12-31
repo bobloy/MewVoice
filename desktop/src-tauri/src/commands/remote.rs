@@ -130,9 +130,17 @@ fn normalize_remote_sort(sort: &str) -> &'static str {
     }
 }
 
+fn normalize_remote_order(order: Option<&str>) -> &'static str {
+    match order {
+        Some("asc") => "asc",
+        _ => "desc",
+    }
+}
+
 #[tauri::command]
 pub async fn list_remote_packs(
     sort: String,
+    order: Option<String>,
     q: String,
     gender: String,
     offset: u32,
@@ -140,6 +148,7 @@ pub async fn list_remote_packs(
     cursor: Option<String>,
 ) -> Result<String, String> {
     let normalized_sort = normalize_remote_sort(&sort);
+    let normalized_order = normalize_remote_order(order.as_deref());
     let normalized_gender = match gender.as_str() {
         "male" => "male",
         "female" => "female",
@@ -165,6 +174,9 @@ pub async fn list_remote_packs(
         }
         query.append_pair("limit", &clamped_limit.to_string());
         query.append_pair("sort", normalized_sort);
+        if normalized_order == "asc" {
+            query.append_pair("order", "asc");
+        }
         if !clamped_q.is_empty() {
             query.append_pair("q", &clamped_q);
         }
@@ -366,6 +378,14 @@ mod tests {
         assert_eq!(normalize_remote_sort("downloads"), "downloads");
         assert_eq!(normalize_remote_sort("popular"), "newest");
         assert_eq!(normalize_remote_sort(""), "newest");
+    }
+
+    #[test]
+    fn normalize_remote_order_allows_asc_and_defaults_to_desc() {
+        assert_eq!(normalize_remote_order(Some("asc")), "asc");
+        assert_eq!(normalize_remote_order(Some("desc")), "desc");
+        assert_eq!(normalize_remote_order(None), "desc");
+        assert_eq!(normalize_remote_order(Some("random")), "desc");
     }
 
     #[test]

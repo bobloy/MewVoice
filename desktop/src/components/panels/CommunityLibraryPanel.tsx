@@ -13,8 +13,61 @@ interface CommunityLibraryPanelProps {
 const PAGE_SIZE = 20;
 const SEARCH_DEBOUNCE_MS = 250;
 
+const SORT_OPTIONS: readonly {
+  value: CommunityLibraryFilters['sort'];
+  label: string;
+  reversedHint: string;
+}[] = [
+  { value: 'newest', label: 'Newest', reversedHint: 'Oldest first' },
+  { value: 'top', label: 'Top Rated', reversedHint: 'Lowest rated first' },
+  { value: 'downloads', label: 'Most Downloads', reversedHint: 'Fewest downloads first' },
+];
+
+const PREVIEW_ACTIONS = [
+  'Normal',
+  'Hit',
+  'Angry',
+  'Happy',
+  'Death',
+  'Sad',
+  'Hiss',
+  'Purr',
+  'Sing',
+] as const;
+
+interface PreviewClipChoice {
+  action: string;
+  index: number;
+}
+
+function pickRandomCommunityClip(
+  clipCounts: Record<string, number> | null | undefined,
+  previous?: PreviewClipChoice | null,
+): PreviewClipChoice | null {
+  if (!clipCounts || typeof clipCounts !== 'object') return null;
+  const candidates: PreviewClipChoice[] = [];
+  for (const action of PREVIEW_ACTIONS) {
+    const rawCount = clipCounts[action];
+    const count =
+      typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 0
+        ? Math.floor(rawCount)
+        : 0;
+    for (let index = 0; index < count; index++) {
+      candidates.push({ action, index });
+    }
+  }
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+  const pool = previous
+    ? candidates.filter((c) => c.action !== previous.action || c.index !== previous.index)
+    : candidates;
+  const effectivePool = pool.length > 0 ? pool : candidates;
+  return effectivePool[Math.floor(Math.random() * effectivePool.length)] ?? candidates[0];
+}
+
 const DEFAULT_FILTERS: CommunityLibraryFilters = {
   sort: 'newest',
+  order: 'desc',
   q: '',
   gender: 'all',
 };
@@ -48,9 +101,11 @@ export default function CommunityLibraryPanel({
   const fetchIdRef = useRef(0);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const lastPreviewByPackRef = useRef<Map<string, PreviewClipChoice>>(new Map());
   const searchQueryRef = useRef(filters.q);
   const nonSearchFiltersRef = useRef({
     sort: filters.sort,
+    order: filters.order ?? 'desc',
     gender: filters.gender,
   });
 
@@ -103,9 +158,10 @@ export default function CommunityLibraryPanel({
   useEffect(() => {
     nonSearchFiltersRef.current = {
       sort: filters.sort,
+      order: filters.order ?? 'desc',
       gender: filters.gender,
     };
-  }, [filters.sort, filters.gender]);
+  }, [filters.sort, filters.order, filters.gender]);
 
   useEffect(() => {
     fetchPacks(
@@ -116,7 +172,7 @@ export default function CommunityLibraryPanel({
       0,
       false,
     );
-  }, [fetchPacks, filters.sort, filters.gender]);
+  }, [fetchPacks, filters.sort, filters.order, filters.gender]);
 
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -184,8 +240,8 @@ export default function CommunityLibraryPanel({
     [onInstallPack],
   );
 
-  const handlePreview = useCallback((packId: string) => {
-    if (playingPackId === packId) {
+  const handlePreview = useCallback((pack: CommunityPackMeta) => {
+    if (playingPackId === pack.id) {
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
@@ -199,15 +255,23 @@ export default function CommunityLibraryPanel({
       audioRef.current = null;
     }
 
+    const previous = lastPreviewByPackRef.current.get(pack.id) ?? null;
+    const picked = pickRandomCommunityClip(pack.clipCounts, previous);
+    if (picked) {
+      lastPreviewByPackRef.current.set(pack.id, picked);
+    }
+
     let url: string;
     try {
-      url = getCommunityPreviewUrl(packId);
+      url = picked
+        ? getCommunityPreviewUrl(pack.id, picked.action, picked.index)
+        : getCommunityPreviewUrl(pack.id);
     } catch {
       return;
     }
     const audio = new Audio(url);
     audioRef.current = audio;
-    setPlayingPackId(packId);
+    setPlayingPackId(pack.id);
 
     audio.play().catch(() => {
       setPlayingPackId(null);
@@ -281,20 +345,47 @@ export default function CommunityLibraryPanel({
           <option value="male">Male</option>
           <option value="female">Female</option>
         </select>
-        <select
-          value={filters.sort}
-          onChange={(e) =>
-            setFilters((current) => ({
-              ...current,
-              sort: e.target.value as CommunityLibraryFilters['sort'],
-            }))
-          }
-          className="px-3 py-1.5 text-sm bg-mew-surface border border-mew-highlight/50 rounded"
-        >
-          <option value="newest">Newest</option>
-          <option value="top">Top score</option>
-          <option value="downloads">Most downloads</option>
-        </select>
+        <div className="flex rounded border border-mew-highlight/50 overflow-hidden">
+          {SORT_OPTIONS.map((option) => {
+            const isActive = filters.sort === option.value;
+            const isReversed = isActive && filters.order === 'asc';
+            const buttonClass = isReversed
+              ? 'bg-mew-highlight text-white'
+              : isActive
+                ? 'bg-mew-accent text-white'
+                : 'bg-mew-surface text-mew-muted hover:text-mew-text';
+            const title = isReversed
+              ? `${option.reversedHint} (click for ${option.label.toLowerCase()} first)`
+              : isActive
+                ? `${option.label} first (click to reverse)`
+                : `Sort by ${option.label.toLowerCase()}`;
+
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={isActive}
+                title={title}
+                onClick={() =>
+                  setFilters((current) => ({
+                    ...current,
+                    sort: option.value,
+                    order:
+                      current.sort === option.value && (current.order ?? 'desc') === 'desc'
+                        ? 'asc'
+                        : 'desc',
+                  }))
+                }
+                className={`inline-flex items-center gap-1 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium transition-colors ${buttonClass}`}
+              >
+                <span>{option.label}</span>
+                {isActive && (
+                  <span aria-hidden="true">{isReversed ? '↑' : '↓'}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
       </div>
 
@@ -345,7 +436,7 @@ export default function CommunityLibraryPanel({
                         </p>
                       </div>
                       <button
-                        onClick={() => handlePreview(pack.id)}
+                        onClick={() => handlePreview(pack)}
                         className={`px-2 py-1 text-xs rounded border transition-colors ${
                           isPlaying
                             ? 'bg-mew-accent text-white border-mew-accent'

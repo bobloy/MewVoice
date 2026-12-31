@@ -561,6 +561,13 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
     params.push(authorFilter);
   }
 
+  if (hasRecommended) {
+    for (const [action, rec] of Object.entries(RECOMMENDED_CLIPS)) {
+      conditions.push(`COALESCE(CAST(json_extract(p.clip_counts, '$.${action}') AS INTEGER), 0) >= ?`);
+      params.push(rec);
+    }
+  }
+
   const whereClause = conditions.join(' AND ');
   const dir = order === 'asc' ? 'ASC' : 'DESC';
   const cmp = order === 'asc' ? '>' : '<';
@@ -630,15 +637,7 @@ voicepackRoutes.get('/', rateLimit({ bucket: 'list', limit: 120, windowMs: 60_00
       })
     : null;
 
-  let packs = pageRows.map(packRowToMeta);
-
-  if (hasRecommended) {
-    packs = packs.filter((p) =>
-      Object.entries(RECOMMENDED_CLIPS).every(
-        ([action, rec]) => (p.clipCounts[action] || 0) >= rec,
-      ),
-    );
-  }
+  const packs = pageRows.map(packRowToMeta);
 
   if (!user) {
     packs.forEach((p) => { p.userVote = null; });

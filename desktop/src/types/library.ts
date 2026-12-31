@@ -13,6 +13,7 @@ export interface CommunityPackMeta {
 
 export interface CommunityLibraryFilters {
   sort: 'newest' | 'top' | 'downloads';
+  order?: 'desc' | 'asc';
   q: string;
   gender: 'all' | 'male' | 'female';
 }

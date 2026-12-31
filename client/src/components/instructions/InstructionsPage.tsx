@@ -53,8 +53,16 @@ export function InstructionsPage() {
             share it in the community library (requires Steam login).
           </li>
           <li>
+            <span className="text-mew-text font-medium">Browse &amp; preview:</span>{' '}
+            on <span className="text-mew-text font-medium">Browse Packs</span>, click
+            a pack&apos;s play button for a random clip, click any category pill to
+            audition that action, or click an active sort tab a second time to reverse
+            the sort order.
+          </li>
+          <li>
             <span className="text-mew-text font-medium">Install:</span> use
-            MewVoice Desktop (details below).
+            MewVoice Desktop (Windows &amp; Linux / Steam Deck) or extract manually
+            (details below).
           </li>
         </ol>
       </section>
@@ -236,9 +244,31 @@ export function InstructionsPage() {
             <span className="text-mew-text font-medium">Auto-Detect</span>, or{' '}
             <span className="text-mew-text font-medium">Browse</span> to your Mewtator{' '}
             <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">mods</code>{' '}
-            folder.
+            folder (or your Mewgenics{' '}
+            <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">mods</code>{' '}
+            folder on v1.2+).
           </li>
         </ol>
+
+        <h3 className="text-lg font-bold mt-4 mb-2">Mewgenics v1.2+ compatibility</h3>
+        <p className="text-mew-muted text-sm mb-3 leading-relaxed">
+          Mewgenics v1.2+ requires a{' '}
+          <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">modinfo.gon</code>{' '}
+          manifest in every mod folder. Both packs built on{' '}
+          <span className="text-mew-text font-medium">mewvoice.com</span> and{' '}
+          <span className="text-mew-text font-medium">MewVoice Desktop</span> generate{' '}
+          <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">
+            requires_version [1.0 1.1 1.2]
+          </code>{' '}
+          automatically without overwriting custom edits. If you prefer launching
+          v1.2+ without Mewtator, point MewVoice Desktop at your game&apos;s{' '}
+          <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">mods</code>{' '}
+          folder and add{' '}
+          <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">
+            -modpaths &quot;mods/MewVoice&quot;
+          </code>{' '}
+          to Steam Launch Options.
+        </p>
 
         <h3 className="text-lg font-bold mt-4 mb-2">Installing packs</h3>
         <ol className="space-y-3 text-mew-muted text-sm list-decimal list-inside mb-4">

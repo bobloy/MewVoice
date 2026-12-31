@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { sanitizeSteamAvatarUrl } from '@/lib/url';
 import { SteamSignInButton } from '@/components/ui/SteamSignInButton';
@@ -63,16 +63,16 @@ function App() {
     <div className="min-h-screen bg-mew-bg">
       {/* Header */}
       <header className="border-b border-mew-border/30 bg-mew-surface/50 backdrop-blur-sm sticky top-0 z-50">
-        <div className="max-w-4xl mx-auto px-4 py-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <span className="text-3xl">🐱</span>
+        <div className="max-w-4xl mx-auto px-4 py-3 sm:py-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+          <Link to="/create" className="flex items-center gap-3 hover:opacity-90 transition-opacity">
+            <span className="text-3xl" aria-hidden="true">🐱</span>
             <div>
               <h1 className="text-xl font-bold text-mew-text">MewVoice</h1>
               <p className="text-xs text-mew-muted">Custom cat voices for Mewgenics</p>
             </div>
-          </div>
-          <div className="flex items-center gap-4">
-            <nav className="flex gap-4">
+          </Link>
+          <div className="flex flex-wrap items-center gap-4">
+            <nav aria-label="Primary" className="flex gap-4">
               <NavLink to="/create" className={navLinkClass}>
                 Create
               </NavLink>
@@ -150,10 +150,38 @@ function App() {
 
       {/* Footer */}
       <footer className="border-t border-mew-border/20 py-6 mt-12">
-        <p className="text-center text-mew-muted text-sm">
-          Community tool for Mewgenics (works with Mewtator).
-          Not affiliated with Edmund McMillen or Tyler Glaiel.
-        </p>
+        <div className="max-w-4xl mx-auto px-4 text-center text-mew-muted text-sm space-y-2">
+          <p>
+            Community tool for Mewgenics (v1.0, v1.1, and v1.2+ via Mewtator or <code className="font-mono text-xs">-modpaths</code>).
+            Not affiliated with Edmund McMillen or Tyler Glaiel.
+          </p>
+          <p className="text-xs flex items-center justify-center gap-4">
+            <a
+              href="https://github.com/bobloy/MewVoice"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-mew-text underline-offset-2 hover:underline transition-colors"
+            >
+              GitHub
+            </a>
+            <a
+              href="https://github.com/bobloy/MewVoice/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-mew-text underline-offset-2 hover:underline transition-colors"
+            >
+              Desktop Releases
+            </a>
+            <a
+              href="https://www.nexusmods.com/mewgenics/mods/76"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-mew-text underline-offset-2 hover:underline transition-colors"
+            >
+              NexusMods
+            </a>
+          </p>
+        </div>
       </footer>
     </div>
   );

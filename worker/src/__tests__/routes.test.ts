@@ -111,6 +111,20 @@ function createMockEnv(overrides: Partial<Env> = {}) {
           rows = rows.filter((p) => p.steam_id === author);
         }
 
+        const jsonMatches = [...sql.matchAll(/json_extract\(p\.clip_counts, '\$\.([A-Za-z]+)'\)/g)];
+        for (const m of jsonMatches) {
+          const action = m[1];
+          const minCount = Number(bound[idx++]);
+          rows = rows.filter((p) => {
+            try {
+              const counts = JSON.parse(p.clip_counts) as Record<string, number>;
+              return (counts[action] ?? 0) >= minCount;
+            } catch {
+              return false;
+            }
+          });
+        }
+
         const isAsc = sql.includes('ORDER BY p.downloads ASC') || sql.includes('ORDER BY p.score ASC') || sql.includes('ORDER BY p.created_at ASC');
         const dirSign = isAsc ? 1 : -1;
 
@@ -263,11 +277,32 @@ function createMockEnv(overrides: Partial<Env> = {}) {
       }
       if (sql.startsWith('SELECT COUNT(*) as total FROM packs p')) {
         let idx = 0;
+        let rows = [...packs.values()].filter((p) => p.published === 1);
         if (sql.includes('LIKE ?')) idx += 4;
-        if (sql.includes('p.gender = ?')) idx += 1;
-        const minScore = Number(bound[idx] ?? 0);
-        const total = [...packs.values()].filter((p) => p.published === 1 && p.score >= minScore).length;
-        return { total };
+        if (sql.includes('p.gender = ?')) {
+          const g = String(bound[idx++]);
+          rows = rows.filter((p) => p.gender === g);
+        }
+        const minScore = Number(bound[idx++] ?? 0);
+        rows = rows.filter((p) => p.score >= minScore);
+        if (sql.includes('p.steam_id = ?')) {
+          const author = String(bound[idx++]);
+          rows = rows.filter((p) => p.steam_id === author);
+        }
+        const jsonMatches = [...sql.matchAll(/json_extract\(p\.clip_counts, '\$\.([A-Za-z]+)'\)/g)];
+        for (const m of jsonMatches) {
+          const action = m[1];
+          const minCount = Number(bound[idx++]);
+          rows = rows.filter((p) => {
+            try {
+              const counts = JSON.parse(p.clip_counts) as Record<string, number>;
+              return (counts[action] ?? 0) >= minCount;
+            } catch {
+              return false;
+            }
+          });
+        }
+        return { total: rows.length };
       }
       if (sql.startsWith('INSERT INTO download_events')) {
         const [packId, clientHash, expiresAt, nowIso] = bound.map(String);
@@ -2116,5 +2151,61 @@ describe('worker HTTP routes integration', () => {
     const d2 = (await d2Res.json()) as { packs: { id: string }[]; hasMore: boolean };
     expect(d2.packs.map((p) => p.id)).toEqual(['p-oldest']);
     expect(d2.hasMore).toBe(false);
+  });
+
+  it('pushes hasRecommended=true into SQL so total and page size stay accurate', async () => {
+    const { env, packs } = createMockEnv();
+    const { ctx } = createMockCtx();
+
+    const fullCounts = JSON.stringify({
+      Normal: 4,
+      Hit: 5,
+      Angry: 4,
+      Happy: 4,
+      Death: 4,
+      Sad: 4,
+      Hiss: 4,
+      Purr: 4,
+      Sing: 1,
+    });
+    const partialCounts = JSON.stringify({ Normal: 1, Hit: 1 });
+
+    const addPack = (id: string, createdAt: string, clipCounts: string) => {
+      packs.set(id, {
+        id,
+        name: id,
+        author: 'Tester',
+        gender: 'male',
+        description: '',
+        clip_counts: clipCounts,
+        created_at: createdAt,
+        downloads: 0,
+        score: 1,
+        steam_id: '76561198000000001',
+        steam_name: 'Tester',
+        steam_avatar: null,
+        r2_key: `library/${id}.zip`,
+        published: 1,
+        claim_token_hash: null,
+      });
+    };
+
+    addPack('partial-newest', '2026-12-31T04:00:00.000Z', partialCounts);
+    addPack('complete-1', '2026-12-31T03:00:00.000Z', fullCounts);
+    addPack('partial-mid', '2026-12-31T02:00:00.000Z', partialCounts);
+    addPack('complete-2', '2026-12-31T01:00:00.000Z', fullCounts);
+
+    const res = await app.fetch(
+      new Request('https://mewvoice.com/api/voicepacks?hasRecommended=true&limit=2', {
+        headers: { 'CF-Connecting-IP': '10.12.0.1' },
+      }),
+      env,
+      ctx,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { packs: { id: string }[]; total: number; hasMore: boolean };
+    expect(body.total).toBe(2);
+    expect(body.hasMore).toBe(false);
+    expect(body.packs.map((p) => p.id)).toEqual(['complete-1', 'complete-2']);
   });
 });

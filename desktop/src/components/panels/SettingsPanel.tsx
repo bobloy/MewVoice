@@ -151,11 +151,12 @@ export default function SettingsPanel({
       {/* Mod root path */}
       <div className="mb-6">
         <label className="block text-sm font-medium text-mew-muted mb-2">
-          Mewtator Mod Root
+          Mod Root Folder (Mewtator or Mewgenics v1.2+)
         </label>
         <p className="text-xs text-mew-muted/60 mb-3">
-          The root mods directory for Mewtator (e.g., .../Mewtator/mods/).
-          The app writes to a MewVoice subfolder inside this.
+          Your Mewtator mods directory (e.g., .../Mewtator/mods/) or your Mewgenics
+          game mods folder on v1.2+. MewVoice writes to a MewVoice subfolder with
+          description.json and modinfo.gon automatically.
         </p>
         {!modRoot && (
           <p className="text-xs text-mew-muted/70 mb-3">

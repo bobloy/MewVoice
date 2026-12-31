@@ -102,4 +102,78 @@ describe('Panel safety guards', () => {
 
     vi.unstubAllGlobals();
   });
+
+  it('CommunityLibraryPanel toggles reverse sort on second click and picks indexed preview clips', async () => {
+    const audioUrls: string[] = [];
+    class MockAudio {
+      onended: (() => void) | null = null;
+      constructor(url: string) {
+        audioUrls.push(url);
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {}
+    }
+    vi.stubGlobal('Audio', MockAudio);
+
+    const remotePack: CommunityPackMeta = {
+      id: 'indexed_pack_1',
+      name: 'Indexed Cat',
+      author: 'Author',
+      gender: 'female',
+      description: 'Desc',
+      clipCounts: { Normal: 1 },
+      createdAt: '2026-01-01T00:00:00Z',
+      downloads: 42,
+      score: 7,
+    };
+
+    mockListCommunityPacks.mockResolvedValue({
+      packs: [remotePack],
+      total: 1,
+      hasMore: false,
+      nextCursor: null,
+    });
+
+    render(
+      <CommunityLibraryPanel
+        modRoot="C:\\mods"
+        installedPackIds={[]}
+        onInstallPack={async () => {}}
+        onOpenSettings={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Indexed Cat')).toBeInTheDocument();
+    });
+
+    // Clicking active Newest button reverses sort to asc
+    await userEvent.click(screen.getByRole('button', { name: /Newest/i }));
+    await waitFor(() => {
+      expect(mockListCommunityPacks).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sort: 'newest', order: 'asc' }),
+        0,
+        20,
+        undefined,
+      );
+    });
+
+    // Clicking Most Downloads switches to downloads desc, then second click flips to asc
+    await userEvent.click(screen.getByRole('button', { name: /Most Downloads/i }));
+    await waitFor(() => {
+      expect(mockListCommunityPacks).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sort: 'downloads', order: 'desc' }),
+        0,
+        20,
+        undefined,
+      );
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /Preview/i }));
+    expect(audioUrls).toEqual(['/api/voicepacks/indexed_pack_1/preview?action=Normal&index=0']);
+
+    vi.unstubAllGlobals();
+  });
 });
