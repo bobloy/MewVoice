@@ -9,8 +9,42 @@ export function useAppState() {
   const [state, setState] = useState<AppState>(createDefaultState());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [gameRunning, setGameRunning] = useState(false);
+  const [isRestoringVanilla, setIsRestoringVanilla] = useState(false);
   const [patchDirty, setPatchDirty] = useState(false);
   const saveTimeout = useRef<ReturnType<typeof setTimeout>>(undefined);
+
+  const refreshGameRunning = useCallback(async () => {
+    try {
+      const running = await cmd.isGameRunning();
+      setGameRunning(running);
+      return running;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  // Poll Mewgenics.exe status on mount, window focus, and every 5 seconds
+  useEffect(() => {
+    let cancelled = false;
+    const poll = () => {
+      cmd
+        .isGameRunning()
+        .then((running) => {
+          if (!cancelled) setGameRunning(running);
+        })
+        .catch(() => {});
+    };
+    poll();
+    window.addEventListener('focus', poll);
+    const timer = setInterval(poll, 5000);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', poll);
+      clearInterval(timer);
+    };
+  }, []);
 
   // Load state on mount
   useEffect(() => {
@@ -179,8 +213,47 @@ export function useAppState() {
       setError(null);
     } catch (e) {
       setError(String(e));
+      void refreshGameRunning();
     }
-  }, [state.mewtatorModRoot, state.packs, state.mutedBasePacks]);
+  }, [state.mewtatorModRoot, state.packs, state.mutedBasePacks, refreshGameRunning]);
+
+  const restoreVanillaVoices = useCallback(async () => {
+    if (!state.mewtatorModRoot) {
+      setError('Mewtator mod root not configured');
+      return;
+    }
+    setIsRestoringVanilla(true);
+    try {
+      const outcome = await cmd.restoreVanillaVoices(state.mewtatorModRoot);
+      const nextPacks = state.packs.map((p) =>
+        p.isBasePack ? p : { ...p, isEnabled: false },
+      );
+      const vanillaHash = await hashPatchContent(buildVoicePatch(nextPacks, []));
+      setState((s) => ({
+        ...s,
+        packs: s.packs.map((p) => (p.isBasePack ? p : { ...p, isEnabled: false })),
+        mutedBasePacks: [],
+        activeProfileId: null,
+        lastPatchHash: vanillaHash,
+      }));
+      setPatchDirty(false);
+      setError(null);
+      const message =
+        outcome === 'cleaned'
+          ? 'Vanilla voices restored. Cleaned MewVoice entries from catgen.gon.patch while preserving your custom edits.'
+          : outcome === 'removed'
+            ? 'Vanilla voices restored. Removed catgen.gon.patch, disabled custom packs, and unmuted base voices.'
+            : outcome === 'preserved'
+              ? 'Vanilla voices restored in MewVoice. Disabled custom packs, unmuted base voices, and left unrelated custom patch entries intact.'
+              : 'Vanilla voices restored. All custom packs disabled and base game voices unmuted.';
+      setStatusNotice(message);
+    } catch (e) {
+      setError(String(e));
+      void refreshGameRunning();
+    } finally {
+      setIsRestoringVanilla(false);
+    }
+  }, [state.mewtatorModRoot, state.packs, refreshGameRunning]);
 
   const importZip = useCallback(
     async (zipPath: string) => {
@@ -194,9 +267,10 @@ export function useAppState() {
         setError(null);
       } catch (e) {
         setError(String(e));
+        void refreshGameRunning();
       }
     },
-    [state.mewtatorModRoot, addPack],
+    [state.mewtatorModRoot, addPack, refreshGameRunning],
   );
 
   const installPublishedPack = useCallback(
@@ -211,9 +285,10 @@ export function useAppState() {
         setError(null);
       } catch (e) {
         setError(String(e));
+        void refreshGameRunning();
       }
     },
-    [state.mewtatorModRoot, addPack],
+    [state.mewtatorModRoot, addPack, refreshGameRunning],
   );
 
   const uninstallPack = useCallback(
@@ -227,9 +302,10 @@ export function useAppState() {
         setError(null);
       } catch (e) {
         setError(String(e));
+        void refreshGameRunning();
       }
     },
-    [state.mewtatorModRoot, state.packs, removePack],
+    [state.mewtatorModRoot, state.packs, removePack, refreshGameRunning],
   );
 
   const scanPacks = useCallback(async () => {
@@ -262,6 +338,9 @@ export function useAppState() {
     state,
     loading,
     error,
+    statusNotice,
+    gameRunning,
+    isRestoringVanilla,
     patchDirty,
     setModRoot,
     setAutoSync,
@@ -274,10 +353,13 @@ export function useAppState() {
     applyProfile,
     deleteProfile,
     regeneratePatch,
+    restoreVanillaVoices,
     importZip,
     installPublishedPack,
     uninstallPack,
     scanPacks,
+    refreshGameRunning,
     clearError: () => setError(null),
+    clearStatusNotice: () => setStatusNotice(null),
   };
 }

@@ -1,3 +1,4 @@
+use crate::commands::process::{ensure_game_not_running, format_fs_error};
 use crate::commands::security::{
     atomic_write_new_temp, ensure_real_dir, is_windows_reserved_name, read_bounded,
     validate_mod_root, validate_safe_folder_name,
@@ -142,6 +143,7 @@ fn stream_entry_bounded<R: Read>(
 /// Returns the installed pack metadata as JSON.
 #[tauri::command]
 pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String> {
+    ensure_game_not_running()?;
     let root = validate_mod_root(&mod_root)?;
     let canonical_root = fs::canonicalize(&root)
         .map_err(|e| format!("Failed to resolve mod root directory: {e}"))?;
@@ -451,13 +453,13 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     if has_audio {
         if had_existing_audio_dir {
             fs::rename(&final_audio_dir, &backup_audio_dir)
-                .map_err(|e| format!("Failed to replace existing audio folder: {e}"))?;
+                .map_err(|e| format_fs_error("Failed to replace existing audio folder", &e))?;
         }
         if let Err(e) = fs::rename(&staged_audio_dir, &final_audio_dir) {
             if had_existing_audio_dir {
                 let _ = fs::rename(&backup_audio_dir, &final_audio_dir);
             }
-            return Err(format!("Failed to finalize audio folder: {e}"));
+            return Err(format_fs_error("Failed to finalize audio folder", &e));
         }
     }
 
@@ -469,7 +471,7 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
                     let _ = fs::rename(&backup_audio_dir, &final_audio_dir);
                 }
             }
-            return Err(format!("Failed to finalize .gon file: {e}"));
+            return Err(format_fs_error("Failed to finalize .gon file", &e));
         }
     }
 
@@ -531,6 +533,7 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
 /// Uninstall a voice pack by removing its audio folder and .gon file.
 #[tauri::command]
 pub fn uninstall_pack(mod_root: String, folder_name: String) -> Result<(), String> {
+    ensure_game_not_running()?;
     let root = validate_mod_root(&mod_root)?;
     validate_safe_folder_name(&folder_name)?;
 
@@ -576,7 +579,7 @@ pub fn uninstall_pack(mod_root: String, folder_name: String) -> Result<(), Strin
                     return Err("Audio folder escapes voices directory".to_string());
                 }
                 fs::remove_dir_all(&audio_dir)
-                    .map_err(|e| format!("Failed to remove audio folder: {e}"))?;
+                    .map_err(|e| format_fs_error("Failed to remove audio folder", &e))?;
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -597,7 +600,7 @@ pub fn uninstall_pack(mod_root: String, folder_name: String) -> Result<(), Strin
                     return Err(".gon file escapes voices directory".to_string());
                 }
                 fs::remove_file(&gon_file)
-                    .map_err(|e| format!("Failed to remove .gon file: {e}"))?;
+                    .map_err(|e| format_fs_error("Failed to remove .gon file", &e))?;
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -620,7 +623,7 @@ pub fn uninstall_pack(mod_root: String, folder_name: String) -> Result<(), Strin
                     return Err("Metadata file escapes MewVoice directory".to_string());
                 }
                 fs::remove_file(&meta_file)
-                    .map_err(|e| format!("Failed to remove metadata file: {e}"))?;
+                    .map_err(|e| format_fs_error("Failed to remove metadata file", &e))?;
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -651,8 +654,24 @@ fn chrono_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::process::{with_game_running_override, GAME_RUNNING_ERROR};
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    fn install_when_stopped(zip_path: &Path, root: &Path) -> Result<String, String> {
+        with_game_running_override(false, || {
+            install_pack(
+                zip_path.to_string_lossy().to_string(),
+                root.to_string_lossy().to_string(),
+            )
+        })
+    }
+
+    fn uninstall_when_stopped(root: &Path, folder_name: &str) -> Result<(), String> {
+        with_game_running_override(false, || {
+            uninstall_pack(root.to_string_lossy().to_string(), folder_name.to_string())
+        })
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -703,11 +722,7 @@ mod tests {
             ],
         );
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(err.contains("Unsafe audio path"), "unexpected error: {err}");
         assert!(!root.join("MewVoice").join("escape.txt").exists());
         assert!(!root.join("escape.txt").exists());
@@ -728,11 +743,7 @@ mod tests {
             ],
         );
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(err.contains("outside pack folder"), "unexpected error: {err}");
         assert!(!root.join("MewVoice/audio/voices/other_cat").exists());
         assert!(!root.join("MewVoice/audio/voices/good_cat.gon").exists());
@@ -765,11 +776,7 @@ mod tests {
                 ],
             );
 
-            let err = install_pack(
-                zip_path.to_string_lossy().to_string(),
-                root.to_string_lossy().to_string(),
-            )
-            .unwrap_err();
+            let err = install_when_stopped(&zip_path, &root).unwrap_err();
             assert!(
                 err.contains("Unsafe audio path"),
                 "case {tag}: unexpected error: {err}"
@@ -791,11 +798,7 @@ mod tests {
             ],
         );
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(
             err.contains("Invalid pack folder name"),
             "unexpected error: {err}"
@@ -820,11 +823,7 @@ mod tests {
         }
         writer.finish().unwrap();
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(err.contains("too many entries"), "unexpected error: {err}");
         fs::remove_dir_all(&root).ok();
     }
@@ -842,11 +841,7 @@ mod tests {
             ],
         );
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(
             err.contains("exceeds maximum allowed size"),
             "unexpected error: {err}"
@@ -874,11 +869,7 @@ mod tests {
         }
         writer.finish().unwrap();
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(
             err.contains("exceeds maximum allowed size"),
             "unexpected error: {err}"
@@ -909,11 +900,7 @@ mod tests {
         }
         writer.finish().unwrap();
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(
             err.contains("exceeds maximum uncompressed size"),
             "unexpected error: {err}"
@@ -941,11 +928,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
 
-        let err = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap_err();
+        let err = install_when_stopped(&zip_path, &root).unwrap_err();
         assert!(err.contains("symlink"), "unexpected error: {err}");
         assert_no_staging_leftovers(&root);
         fs::remove_dir_all(&root).ok();
@@ -957,13 +940,51 @@ mod tests {
         let sibling = root.join("MewVoice").join("audio").join("other");
         fs::create_dir_all(&sibling).unwrap();
 
-        let err = uninstall_pack(root.to_string_lossy().to_string(), "../other".to_string())
-            .unwrap_err();
+        let err = uninstall_when_stopped(&root, "../other").unwrap_err();
         assert!(
             err.contains("Invalid pack folder name"),
             "unexpected error: {err}"
         );
         assert!(sibling.exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn install_and_uninstall_reject_when_mewgenics_is_running() {
+        let root = temp_dir("game-running-guard");
+        let zip_path = root.join("pack.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("audio/voices/live_cat.gon", b"voice {}"),
+                ("audio/voices/live_cat/normal1.wav", b"RIFF"),
+            ],
+        );
+
+        let install_err = with_game_running_override(true, || {
+            install_pack(
+                zip_path.to_string_lossy().to_string(),
+                root.to_string_lossy().to_string(),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(install_err, GAME_RUNNING_ERROR);
+        assert!(!root.join("MewVoice/audio/voices/live_cat.gon").exists());
+
+        // Install while game is stopped, then verify uninstall is blocked while game is running
+        install_when_stopped(&zip_path, &root).unwrap();
+        assert!(root.join("MewVoice/audio/voices/live_cat.gon").exists());
+
+        let uninstall_err = with_game_running_override(true, || {
+            uninstall_pack(root.to_string_lossy().to_string(), "live_cat".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(uninstall_err, GAME_RUNNING_ERROR);
+        assert!(root.join("MewVoice/audio/voices/live_cat.gon").exists());
+        assert!(root
+            .join("MewVoice/audio/voices/live_cat/normal1.wav")
+            .exists());
 
         fs::remove_dir_all(&root).ok();
     }
@@ -994,11 +1015,7 @@ mod tests {
             ],
         );
 
-        let installed_json = install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap();
+        let installed_json = install_when_stopped(&zip_path, &root).unwrap();
         let installed: serde_json::Value = serde_json::from_str(&installed_json).unwrap();
         assert_eq!(installed["id"], "custom_test_cat_12345678");
         assert!(root
@@ -1037,11 +1054,7 @@ mod tests {
                 ("audio/voices/custom_test_cat_12345678/normal1.mp3", b"ID3"),
             ],
         );
-        install_pack(
-            zip_path.to_string_lossy().to_string(),
-            root.to_string_lossy().to_string(),
-        )
-        .unwrap();
+        install_when_stopped(&zip_path, &root).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("MewVoice/audio/voices/custom_test_cat_12345678.gon"))
                 .unwrap(),
@@ -1055,11 +1068,7 @@ mod tests {
             .exists());
         assert_no_staging_leftovers(&root);
 
-        uninstall_pack(
-            root.to_string_lossy().to_string(),
-            "custom_test_cat_12345678".to_string(),
-        )
-        .unwrap();
+        uninstall_when_stopped(&root, "custom_test_cat_12345678").unwrap();
         assert!(!root
             .join("MewVoice/audio/voices/custom_test_cat_12345678")
             .exists());

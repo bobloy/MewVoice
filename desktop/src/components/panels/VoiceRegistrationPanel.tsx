@@ -9,7 +9,10 @@ interface VoiceRegistrationPanelProps {
   mutedBasePacks: string[];
   modRoot: string | null;
   patchDirty: boolean;
+  gameRunning?: boolean;
+  isRestoringVanilla?: boolean;
   onRegenerate: () => void;
+  onRestoreVanilla?: () => void;
   onSetFrequency: (packId: string, freq: number) => void;
   onOpenSettings?: () => void;
 }
@@ -19,7 +22,10 @@ export default function VoiceRegistrationPanel({
   mutedBasePacks,
   modRoot,
   patchDirty,
+  gameRunning = false,
+  isRestoringVanilla = false,
   onRegenerate,
+  onRestoreVanilla,
   onSetFrequency,
   onOpenSettings,
 }: VoiceRegistrationPanelProps) {
@@ -82,23 +88,41 @@ export default function VoiceRegistrationPanel({
   return (
     <div className="flex flex-col min-h-0 flex-1">
       <div className="flex-shrink-0">
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex items-center justify-between gap-3 mb-6">
         <div>
           <h2 className="text-xl font-semibold">Voice Registration</h2>
           <p className="text-sm text-mew-muted mt-1">
             {enabledPacks.length} pack{enabledPacks.length !== 1 ? 's' : ''} enabled
           </p>
         </div>
-        <button
-          onClick={onRegenerate}
-          disabled={Boolean(patchError) || (!patchDirty && enabledPacks.length > 0)}
-          className={`px-4 py-2 text-sm rounded transition-colors ${patchDirty && !patchError
-              ? 'bg-mew-accent text-white hover:bg-mew-accent/80'
-              : 'bg-mew-surface border border-mew-highlight/50 text-mew-muted'
-            }`}
-        >
-          {patchDirty ? 'Regenerate Voice Patch' : 'Patch Up to Date'}
-        </button>
+        <div className="flex items-center gap-2">
+          {onRestoreVanilla && (
+            <button
+              type="button"
+              onClick={onRestoreVanilla}
+              disabled={gameRunning || isRestoringVanilla}
+              title={
+                gameRunning
+                  ? 'Close Mewgenics before restoring vanilla voices'
+                  : 'Remove MewVoice entries from catgen.gon.patch, disable custom packs, and unmute base voices'
+              }
+              className="px-3 py-2 text-sm rounded bg-mew-surface border border-mew-highlight/50 text-mew-text hover:bg-mew-highlight/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isRestoringVanilla ? 'Restoring...' : 'Restore Vanilla Voices'}
+            </button>
+          )}
+          <button
+            onClick={onRegenerate}
+            disabled={gameRunning || Boolean(patchError) || (!patchDirty && enabledPacks.length > 0)}
+            title={gameRunning ? 'Close Mewgenics before updating the voice patch' : undefined}
+            className={`px-4 py-2 text-sm rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${patchDirty && !patchError && !gameRunning
+                ? 'bg-mew-accent text-white hover:bg-mew-accent/80'
+                : 'bg-mew-surface border border-mew-highlight/50 text-mew-muted'
+              }`}
+          >
+            {patchDirty ? 'Regenerate Voice Patch' : 'Patch Up to Date'}
+          </button>
+        </div>
       </div>
 
       {/* Dirty indicator */}

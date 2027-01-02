@@ -160,7 +160,10 @@ pub fn atomic_write_new_temp(dir: &Path, target: &Path, bytes: &[u8]) -> Result<
 
     if let Err(e) = fs::rename(&temp_path, target) {
         let _ = fs::remove_file(&temp_path);
-        return Err(format!("Failed to finalize file write: {e}"));
+        return Err(crate::commands::process::format_fs_error(
+            "Failed to finalize file write",
+            &e,
+        ));
     }
 
     Ok(())

@@ -6,16 +6,22 @@ import { useState } from 'react';
 interface SettingsPanelProps {
   modRoot: string | null;
   autoSync: boolean;
+  gameRunning?: boolean;
+  isRestoringVanilla?: boolean;
   onSetModRoot: (path: string | null) => void;
   onSetAutoSync: (enabled: boolean) => void;
+  onRestoreVanilla?: () => void;
   onScan: () => void;
 }
 
 export default function SettingsPanel({
   modRoot,
   autoSync,
+  gameRunning = false,
+  isRestoringVanilla = false,
   onSetModRoot,
   onSetAutoSync,
+  onRestoreVanilla,
   onScan,
 }: SettingsPanelProps) {
   const [updateStatus, setUpdateStatus] = useState<string>('');
@@ -266,6 +272,36 @@ export default function SettingsPanel({
           </button>
         </div>
       </div>
+
+      {/* Vanilla voice rollback */}
+      {onRestoreVanilla && (
+        <div className="mb-6 pt-6 border-t border-mew-highlight/30">
+          <h3 className="text-sm font-medium text-mew-muted mb-1">
+            Vanilla Voice Rollback
+          </h3>
+          <p className="text-xs text-mew-muted/60 mb-3">
+            Cleanly remove MewVoice&apos;s managed block from{' '}
+            <code className="font-mono">catgen.gon.patch</code>, disable all custom
+            packs, and unmute base game voices. Your installed pack files and any
+            custom edits outside MewVoice&apos;s markers are preserved.
+          </p>
+          <button
+            type="button"
+            onClick={onRestoreVanilla}
+            disabled={!modRoot || gameRunning || isRestoringVanilla}
+            title={
+              !modRoot
+                ? 'Configure a mod folder first'
+                : gameRunning
+                  ? 'Close Mewgenics before restoring vanilla voices'
+                  : undefined
+            }
+            className="px-3 py-1.5 text-xs font-medium rounded bg-mew-surface border border-mew-highlight/50 text-mew-text hover:bg-mew-highlight/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isRestoringVanilla ? 'Restoring...' : 'Restore Vanilla Voices'}
+          </button>
+        </div>
+      )}
 
       {/* About */}
       <div className="pt-6 border-t border-mew-highlight/30">

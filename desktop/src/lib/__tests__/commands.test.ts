@@ -3,7 +3,9 @@ import {
   TauriCommandError,
   loadState,
   detectModPaths,
+  isGameRunning,
   readVoicePatch,
+  restoreVanillaVoices,
   onPackDownloadProgress,
   getCommunityPreviewUrl,
   installPublishedPack,
@@ -23,7 +25,9 @@ describe('commands', () => {
     const state = await loadState();
     expect(state.packs).toEqual([]);
     expect(await detectModPaths()).toEqual([]);
+    expect(await isGameRunning()).toBe(false);
     expect(await readVoicePatch('C:\\mods')).toBeNull();
+    expect(await restoreVanillaVoices('C:\\mods')).toBe('already_clean');
     const unlisten = await onPackDownloadProgress(() => {});
     expect(typeof unlisten).toBe('function');
     unlisten();

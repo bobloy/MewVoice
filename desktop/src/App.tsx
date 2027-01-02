@@ -16,12 +16,12 @@ function App() {
   // Don't show dirty indicator when auto-sync will handle it
   const showDirty = patchDirty && !state.autoSync;
 
-  // Auto-sync: regenerate patch whenever packs change (if enabled)
+  // Auto-sync: regenerate patch whenever packs change (if enabled and game is not running)
   useEffect(() => {
-    if (state.autoSync && patchDirty && state.mewtatorModRoot) {
+    if (state.autoSync && patchDirty && state.mewtatorModRoot && !app.gameRunning) {
       regeneratePatch();
     }
-  }, [state.autoSync, patchDirty, state.mewtatorModRoot, regeneratePatch]);
+  }, [state.autoSync, patchDirty, state.mewtatorModRoot, app.gameRunning, regeneratePatch]);
 
   // Auto-scan packs when mod root changes
   useEffect(() => {
@@ -43,6 +43,10 @@ function App() {
       activePanel={activePanel}
       onNavigate={setActivePanel}
       patchDirty={showDirty}
+      gameRunning={app.gameRunning}
+      onRecheckGame={app.refreshGameRunning}
+      statusNotice={app.statusNotice}
+      onClearStatusNotice={app.clearStatusNotice}
       error={app.error}
       onClearError={app.clearError}
     >
@@ -84,7 +88,10 @@ function App() {
           mutedBasePacks={state.mutedBasePacks}
           modRoot={state.mewtatorModRoot}
           patchDirty={showDirty}
+          gameRunning={app.gameRunning}
+          isRestoringVanilla={app.isRestoringVanilla}
           onRegenerate={regeneratePatch}
+          onRestoreVanilla={app.restoreVanillaVoices}
           onSetFrequency={app.setFrequency}
           onOpenSettings={() => setActivePanel('settings')}
         />
@@ -93,8 +100,11 @@ function App() {
         <SettingsPanel
           modRoot={state.mewtatorModRoot}
           autoSync={state.autoSync}
+          gameRunning={app.gameRunning}
+          isRestoringVanilla={app.isRestoringVanilla}
           onSetModRoot={app.setModRoot}
           onSetAutoSync={app.setAutoSync}
+          onRestoreVanilla={app.restoreVanillaVoices}
           onScan={scanPacks}
         />
       )}

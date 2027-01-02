@@ -3,6 +3,8 @@
 
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import Shell from '@/components/layout/Shell';
+import SettingsPanel from '../SettingsPanel';
 import VoiceRegistrationPanel from '../VoiceRegistrationPanel';
 import CommunityLibraryPanel from '../CommunityLibraryPanel';
 import type { InstalledVoicePack } from '@/types/manager';
@@ -175,5 +177,88 @@ describe('Panel safety guards', () => {
     expect(audioUrls).toEqual(['/api/voicepacks/indexed_pack_1/preview?action=Normal&index=0']);
 
     vi.unstubAllGlobals();
+  });
+
+  it('Shell displays running-game warning banner with Recheck and statusNotice banner', async () => {
+    const onRecheck = vi.fn();
+    const onClearNotice = vi.fn();
+
+    render(
+      <Shell
+        activePanel="packs"
+        onNavigate={() => {}}
+        patchDirty={false}
+        gameRunning={true}
+        onRecheckGame={onRecheck}
+        statusNotice="Vanilla voices restored."
+        onClearStatusNotice={onClearNotice}
+        error={null}
+        onClearError={() => {}}
+      >
+        <div>Body</div>
+      </Shell>,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/Mewgenics is currently running/i);
+    await userEvent.click(screen.getByRole('button', { name: 'Recheck' }));
+    expect(onRecheck).toHaveBeenCalledTimes(1);
+
+    expect(screen.getByRole('status')).toHaveTextContent('Vanilla voices restored.');
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(onClearNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('VoiceRegistrationPanel and SettingsPanel wire Restore Vanilla Voices and respect gameRunning', async () => {
+    const onRestoreReg = vi.fn();
+    const { rerender } = render(
+      <VoiceRegistrationPanel
+        packs={[]}
+        mutedBasePacks={[]}
+        modRoot="C:\\mods"
+        patchDirty={true}
+        gameRunning={false}
+        onRegenerate={() => {}}
+        onRestoreVanilla={onRestoreReg}
+        onSetFrequency={() => {}}
+      />,
+    );
+
+    const restoreBtn = screen.getByRole('button', { name: 'Restore Vanilla Voices' });
+    expect(restoreBtn).toBeEnabled();
+    await userEvent.click(restoreBtn);
+    expect(onRestoreReg).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <VoiceRegistrationPanel
+        packs={[]}
+        mutedBasePacks={[]}
+        modRoot="C:\\mods"
+        patchDirty={true}
+        gameRunning={true}
+        onRegenerate={() => {}}
+        onRestoreVanilla={onRestoreReg}
+        onSetFrequency={() => {}}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Restore Vanilla Voices' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Regenerate Voice Patch' })).toBeDisabled();
+
+    const onRestoreSettings = vi.fn();
+    render(
+      <SettingsPanel
+        modRoot="C:\\mods"
+        autoSync={false}
+        gameRunning={false}
+        onSetModRoot={() => {}}
+        onSetAutoSync={() => {}}
+        onRestoreVanilla={onRestoreSettings}
+        onScan={() => {}}
+      />,
+    );
+    const settingsRestoreButtons = screen.getAllByRole('button', {
+      name: 'Restore Vanilla Voices',
+    });
+    await userEvent.click(settingsRestoreButtons[settingsRestoreButtons.length - 1]);
+    expect(onRestoreSettings).toHaveBeenCalledTimes(1);
   });
 });

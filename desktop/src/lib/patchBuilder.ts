@@ -107,6 +107,51 @@ export function mergeVoicePatch(
 }
 
 /**
+ * Strip only MewVoice's managed block (or a legacy unmarked MewVoice-only patch)
+ * from an existing catgen.gon.patch. Returns null if nothing remains (file can be
+ * removed cleanly), or the preserved non-MewVoice content otherwise.
+ */
+export function stripManagedVoicePatch(
+  existingContent: string | null | undefined,
+): string | null {
+  if (!existingContent || !existingContent.trim()) {
+    return null;
+  }
+
+  const normalized = existingContent.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const beginLineIdx = lines.indexOf(MANAGED_BEGIN);
+  const endLineIdx =
+    beginLineIdx !== -1 ? lines.indexOf(MANAGED_END, beginLineIdx + 1) : -1;
+
+  if (beginLineIdx !== -1 && endLineIdx !== -1) {
+    const beforeClean = lines.slice(0, beginLineIdx).join('\n').replace(/\n+$/, '');
+    const afterClean = lines
+      .slice(endLineIdx + 1)
+      .join('\n')
+      .replace(/^\n+/, '')
+      .replace(/\n+$/, '');
+    const hasBefore = beforeClean.trim().length > 0;
+    const hasAfter = afterClean.trim().length > 0;
+
+    if (!hasBefore && !hasAfter) return null;
+    if (hasBefore && !hasAfter) return `${beforeClean}\n`;
+    if (!hasBefore && hasAfter) return `${afterClean}\n`;
+    return `${beforeClean}\n\n${afterClean}\n`;
+  }
+
+  // Legacy unmarked MewVoice-only patch: a single voice_sets.append { ... } block
+  // with no nested or sibling blocks.
+  const trimmed = normalized.trim();
+  const legacyMatch = /^voice_sets\.append\s*\{([^{}]*)\}$/.test(trimmed);
+  if (legacyMatch) {
+    return null;
+  }
+
+  return normalized;
+}
+
+/**
  * Compute spawn probability percentages for each enabled pack.
  * Returns a Map of pack ID → percentage (0-100).
  */

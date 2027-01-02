@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   buildVoicePatch,
   mergeVoicePatch,
+  stripManagedVoicePatch,
   computeSpawnDistribution,
   MANAGED_BEGIN,
   MANAGED_END,
@@ -102,5 +103,22 @@ describe('patchBuilder', () => {
     expect(merged).toContain('custom_setting true');
     expect(merged).toContain('manual_mod 1');
     expect(merged).toContain(`${MANAGED_BEGIN}\nvoice_sets.append {\n    cat_a 1\n}\n${MANAGED_END}`);
+  });
+
+  it('stripManagedVoicePatch cleans managed and legacy blocks while preserving custom edits', () => {
+    expect(stripManagedVoicePatch(null)).toBeNull();
+    expect(stripManagedVoicePatch('')).toBeNull();
+
+    const managedOnly = `${MANAGED_BEGIN}\nvoice_sets.append {\n    cat_a 1\n}\n${MANAGED_END}\n`;
+    expect(stripManagedVoicePatch(managedOnly)).toBeNull();
+
+    const legacyOnly = 'voice_sets.append {\n    old_cat 2\n}\n';
+    expect(stripManagedVoicePatch(legacyOnly)).toBeNull();
+
+    const mixed = `// custom mod\ncustom_flag true\n\n${MANAGED_BEGIN}\nvoice_sets.append {\n    cat_a 1\n}\n${MANAGED_END}\n// footer\n`;
+    expect(stripManagedVoicePatch(mixed)).toBe('// custom mod\ncustom_flag true\n\n// footer\n');
+
+    const unrelatedMulti = 'voice_sets.append {\n    manual 1\n}\nother_block {\n    k 1\n}\n';
+    expect(stripManagedVoicePatch(unrelatedMulti)).toBe(unrelatedMulti);
   });
 });

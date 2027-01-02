@@ -72,7 +72,16 @@ export async function detectModPaths(): Promise<string[]> {
   return tauriInvoke<string[]>('detect_mod_paths');
 }
 
+// ── Game process guard ──
+
+export async function isGameRunning(): Promise<boolean> {
+  if (!isTauri()) return false;
+  return tauriInvoke<boolean>('is_game_running');
+}
+
 // ── Patch generation ──
+
+export type RestoreVanillaResult = 'already_clean' | 'removed' | 'cleaned' | 'preserved';
 
 export async function readVoicePatch(modRoot: string): Promise<string | null> {
   if (!isTauri()) return null;
@@ -88,6 +97,13 @@ export async function writeVoicePatch(
     return;
   }
   await tauriInvoke('write_voice_patch', { modRoot, content });
+}
+
+export async function restoreVanillaVoices(
+  modRoot: string,
+): Promise<RestoreVanillaResult> {
+  if (!isTauri()) return 'already_clean';
+  return tauriInvoke<RestoreVanillaResult>('restore_vanilla_voices', { modRoot });
 }
 
 // ── Pack installation ──

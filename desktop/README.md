@@ -6,7 +6,7 @@ Native Tauri v2 desktop companion app for [MewVoice](https://mewvoice.com) (Wind
 
 - **One-click Community Library:** Browse, search, reverse-sort (`Newest`, `Top Rated`, `Most Downloads`), preview random clips, and install published packs with streaming SHA-256 verification.
 - **Local pack management:** Import voice pack ZIPs, preview local clips, adjust spawn weights, mute base game voices, and save/switch loadout profiles.
-- **Non-destructive `catgen.gon.patch` merging:** Updates only the `// BEGIN MEWVOICE MANAGED` block so custom user edits are preserved.
+- **Non-destructive `catgen.gon.patch` merging & 1-click rollback:** Updates only the `// BEGIN MEWVOICE MANAGED` block so custom user edits are preserved, guards pack/patch writes while `Mewgenics.exe` is running, and provides a 1-click **Restore Vanilla Voices** rollback.
 - **Mewgenics `v1.0`, `v1.1`, and `v1.2+` support:** Auto-detects Mewtator and Steam library mod paths (including secondary Steam libraries on Windows and Linux / Steam Deck) and generates `description.json` and `modinfo.gon` (`requires_version [1.0 1.1 1.2]`) automatically without overwriting custom files.
 
 ## Development

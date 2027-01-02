@@ -224,6 +224,7 @@ pub async fn download_and_install_pack(
     pack_id: String,
     mod_root: String,
 ) -> Result<String, String> {
+    crate::commands::process::ensure_game_not_running()?;
     let valid_pack_id = validate_pack_id(&pack_id)?;
     let _ = validate_mod_root(&mod_root)?;
 

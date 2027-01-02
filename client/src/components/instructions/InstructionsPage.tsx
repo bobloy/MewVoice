@@ -265,7 +265,7 @@ export function InstructionsPage() {
           <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">mods</code>{' '}
           folder and add{' '}
           <code className="bg-mew-bg rounded px-1.5 py-0.5 text-xs font-mono">
-            -modpaths &quot;mods/MewVoice&quot;
+            -modpaths 1 &quot;mods/MewVoice&quot;
           </code>{' '}
           to Steam Launch Options.
         </p>

@@ -14,7 +14,7 @@ Make, share, and install custom cat voice packs for [Mewgenics](https://store.st
 
 1. Build a pack or download one at [mewvoice.com](https://mewvoice.com).
 2. Install [MewVoice Desktop](https://github.com/bobloy/MewVoice/releases/latest) (Windows and Linux / Steam Deck; also on [NexusMods](https://www.nexusmods.com/mewgenics/mods/76)).
-3. Install [Mewtator](https://www.nexusmods.com/mewgenics/mods/1) (or on Mewgenics `v1.2+`, you can also use Steam Launch Options `-modpaths "mods/MewVoice"` with the game's `mods` folder).
+3. Install [Mewtator](https://www.nexusmods.com/mewgenics/mods/1) (or on Mewgenics `v1.2+`, you can also use Steam Launch Options `-modpaths 1 "mods/MewVoice"` with the game's `mods` folder).
 4. Open MewVoice Desktop, go to **Settings**, and click **Auto-Detect** (or **Browse** to pick your `mods` folder).
 5. Install packs from **Browse Library** or import a ZIP, then launch the game.
 
