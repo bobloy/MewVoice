@@ -6,6 +6,8 @@ import {
   isGameRunning,
   readVoicePatch,
   restoreVanillaVoices,
+  diagnosePackAudio,
+  writeEmoteManifest,
   onPackDownloadProgress,
   getCommunityPreviewUrl,
   installPublishedPack,
@@ -28,6 +30,9 @@ describe('commands', () => {
     expect(await isGameRunning()).toBe(false);
     expect(await readVoicePatch('C:\\mods')).toBeNull();
     expect(await restoreVanillaVoices('C:\\mods')).toBe('already_clean');
+    expect((await diagnosePackAudio('C:\\mods', 'cat_a')).warnings).toEqual([]);
+    expect(await writeEmoteManifest('C:\\mods', true, [])).toBe('written');
+    expect(await writeEmoteManifest('C:\\mods', false, [])).toBe('disabled');
     const unlisten = await onPackDownloadProgress(() => {});
     expect(typeof unlisten).toBe('function');
     unlisten();

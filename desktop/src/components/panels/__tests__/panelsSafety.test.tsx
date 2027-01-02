@@ -4,6 +4,7 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import Shell from '@/components/layout/Shell';
+import InstalledPacksPanel from '../InstalledPacksPanel';
 import SettingsPanel from '../SettingsPanel';
 import VoiceRegistrationPanel from '../VoiceRegistrationPanel';
 import CommunityLibraryPanel from '../CommunityLibraryPanel';
@@ -260,5 +261,57 @@ describe('Panel safety guards', () => {
     });
     await userEvent.click(settingsRestoreButtons[settingsRestoreButtons.length - 1]);
     expect(onRestoreSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('InstalledPacksPanel renders Pack Doctor warnings and wires Check Audio, and SettingsPanel toggles Chat Emote Manifest', async () => {
+    const onDiagnose = vi.fn();
+    const warnedPack: InstalledVoicePack = {
+      id: 'ext_loud_cat',
+      name: 'External Loud Cat',
+      folderName: 'ext_loud_cat',
+      gonFileName: 'ext_loud_cat.gon',
+      author: 'Community',
+      gender: 'male',
+      description: '',
+      isEnabled: true,
+      frequency: 1,
+      isBasePack: false,
+      installedAt: '',
+      packDoctorWarnings: ['Peak clipping detected in 2 clips (max peak 0.0 dBFS).'],
+    };
+
+    render(
+      <InstalledPacksPanel
+        packs={[warnedPack]}
+        modRoot="C:\\mods"
+        onToggle={() => {}}
+        onSetFrequency={() => {}}
+        onImport={() => {}}
+        onUninstall={() => {}}
+        onDiagnosePack={onDiagnose}
+        onScan={() => {}}
+        patchDirty={false}
+      />,
+    );
+
+    expect(screen.getByText('Pack Doctor Audio Check')).toBeInTheDocument();
+    expect(screen.getByText(/Peak clipping detected in 2 clips/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Check Audio' }));
+    expect(onDiagnose).toHaveBeenCalledWith('ext_loud_cat');
+
+    const onToggleEmotes = vi.fn();
+    render(
+      <SettingsPanel
+        modRoot="C:\\mods"
+        autoSync={false}
+        emoteManifestEnabled={true}
+        onSetModRoot={() => {}}
+        onSetAutoSync={() => {}}
+        onSetEmoteManifestEnabled={onToggleEmotes}
+        onScan={() => {}}
+      />,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Toggle Chat Emote Manifest' }));
+    expect(onToggleEmotes).toHaveBeenCalledWith(false);
   });
 });

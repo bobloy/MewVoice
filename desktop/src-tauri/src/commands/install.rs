@@ -166,6 +166,7 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     let mut folder_name = String::new();
     let mut clip_counts: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let mut pack_tool_version = String::new();
+    let mut has_lufs_metadata = false;
     let mut gon_entry_name: Option<String> = None;
 
     // Pass 1: reject symlinks, read bounded metadata_*.json only, locate top-level .gon fallback.
@@ -230,6 +231,17 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
                     }
                     if let Some(tv) = meta.get("tool_version").and_then(|v| v.as_str()) {
                         pack_tool_version = tv.to_string();
+                        if !pack_tool_version.trim().is_empty() {
+                            has_lufs_metadata = true;
+                        }
+                    }
+                    if meta.get("lufs_target").is_some()
+                        || meta
+                            .get("normalized_lufs")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    {
+                        has_lufs_metadata = true;
                     }
                 }
             }
@@ -479,8 +491,22 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     // when auto-sync hasn't written a patch yet.
     crate::commands::catgen::ensure_mod_metadata(&mewvoice_dir)?;
 
+    // Run local Pack Doctor loudness & peak-clipping checks on external third-party
+    // ZIPs that lack mewvoice.com LUFS normalization metadata.
+    let audio_report = if has_audio && !has_lufs_metadata {
+        Some(crate::commands::audio_check::analyze_pack_audio_dir(
+            &final_audio_dir,
+        ))
+    } else {
+        None
+    };
+    let pack_doctor_warnings: Vec<String> = audio_report
+        .as_ref()
+        .map(|r| r.warnings.clone())
+        .unwrap_or_default();
+
     // Persist normalized metadata_<folder_name>.json so Rescan Folder preserves
-    // display name, author, gender, and description across clean state or reinstalls.
+    // display name, author, gender, description, and Pack Doctor warnings.
     let meta_dest = mewvoice_dir.join(format!("metadata_{folder_name}.json"));
     match fs::symlink_metadata(&meta_dest) {
         Ok(meta) => {
@@ -491,7 +517,7 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(format!("Failed to inspect metadata file destination: {e}")),
     }
-    let persisted_meta = serde_json::json!({
+    let mut persisted_meta = serde_json::json!({
         "name": pack_name,
         "author": author,
         "gender": gender,
@@ -500,6 +526,9 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
         "clip_counts": clip_counts,
         "tool_version": pack_tool_version,
     });
+    if !pack_doctor_warnings.is_empty() {
+        persisted_meta["pack_doctor_warnings"] = serde_json::json!(pack_doctor_warnings);
+    }
     let persisted_bytes = serde_json::to_vec_pretty(&persisted_meta)
         .map_err(|e| format!("Failed to serialize pack metadata: {e}"))?;
     atomic_write_new_temp(&mewvoice_dir, &meta_dest, &persisted_bytes)?;
@@ -524,6 +553,12 @@ pub fn install_pack(zip_path: String, mod_root: String) -> Result<String, String
     });
     if let Some(warning) = compatibility_warning {
         result["compatibilityWarning"] = serde_json::Value::String(warning);
+    }
+    if !pack_doctor_warnings.is_empty() {
+        result["packDoctorWarnings"] = serde_json::json!(pack_doctor_warnings);
+    }
+    if let Some(report) = audio_report {
+        result["audioReport"] = serde_json::to_value(report).unwrap_or(serde_json::Value::Null);
     }
 
     log::info!("Installed voice pack: {} ({})", pack_name, voice_set_id);
@@ -1078,6 +1113,66 @@ mod tests {
         assert!(!root
             .join("MewVoice/metadata_custom_test_cat_12345678.json")
             .exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn external_zip_without_lufs_metadata_runs_pack_doctor_and_persists_warnings() {
+        let root = temp_dir("external-pack-doctor");
+        let zip_path = root.join("external_hot.zip");
+
+        // Build a hard-clipped, loud 16-bit mono 44.1 kHz WAV (0.5s)
+        let num_samples = 22_050usize;
+        let data_bytes = (num_samples * 2) as u32;
+        let mut hot_wav = Vec::with_capacity(44 + data_bytes as usize);
+        hot_wav.extend_from_slice(b"RIFF");
+        hot_wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        hot_wav.extend_from_slice(b"WAVE");
+        hot_wav.extend_from_slice(b"fmt ");
+        hot_wav.extend_from_slice(&16u32.to_le_bytes());
+        hot_wav.extend_from_slice(&1u16.to_le_bytes());
+        hot_wav.extend_from_slice(&1u16.to_le_bytes());
+        hot_wav.extend_from_slice(&44_100u32.to_le_bytes());
+        hot_wav.extend_from_slice(&88_200u32.to_le_bytes());
+        hot_wav.extend_from_slice(&2u16.to_le_bytes());
+        hot_wav.extend_from_slice(&16u16.to_le_bytes());
+        hot_wav.extend_from_slice(b"data");
+        hot_wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let s = if (i / 22) % 2 == 0 { 32767i16 } else { -32767i16 };
+            hot_wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // External ZIP has NO metadata_*.json (no tool_version / LUFS metadata)
+        write_test_zip(
+            &zip_path,
+            &[
+                ("audio/voices/third_party_cat.gon", b"voice {}"),
+                ("audio/voices/third_party_cat/normal1.wav", &hot_wav),
+            ],
+        );
+
+        let installed_json = install_when_stopped(&zip_path, &root).unwrap();
+        let installed: serde_json::Value = serde_json::from_str(&installed_json).unwrap();
+        let warnings = installed["packDoctorWarnings"]
+            .as_array()
+            .expect("expected packDoctorWarnings on external hot ZIP");
+        assert!(warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Peak clipping")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("louder than MewVoice")));
+
+        // Persisted warnings survive rescan
+        let scanned_json = crate::commands::scan::scan_installed_packs(
+            root.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let scanned: Vec<serde_json::Value> = serde_json::from_str(&scanned_json).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0]["packDoctorWarnings"].as_array().unwrap().len() >= 2);
 
         fs::remove_dir_all(&root).ok();
     }

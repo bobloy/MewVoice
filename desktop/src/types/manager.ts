@@ -50,6 +50,11 @@ function sanitizeInstalledPack(raw: unknown): InstalledVoicePack | null {
       ? raw.gonFileName
       : `${raw.folderName}.gon`;
   const clipCounts = sanitizeClipCounts(raw.clipCounts);
+  const packDoctorWarnings = Array.isArray(raw.packDoctorWarnings)
+    ? raw.packDoctorWarnings
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .slice(0, 16)
+    : undefined;
 
   const pack: InstalledVoicePack = {
     id: raw.id,
@@ -67,6 +72,9 @@ function sanitizeInstalledPack(raw: unknown): InstalledVoicePack | null {
 
   if (clipCounts !== undefined) {
     pack.clipCounts = clipCounts;
+  }
+  if (packDoctorWarnings && packDoctorWarnings.length > 0) {
+    pack.packDoctorWarnings = packDoctorWarnings;
   }
 
   return pack;
@@ -135,6 +143,8 @@ export interface InstalledVoicePack {
   installedAt: string;
   /** Optional clip counts from metadata */
   clipCounts?: Record<string, number>;
+  /** Non-blocking local Pack Doctor loudness/clipping/format warnings */
+  packDoctorWarnings?: string[];
 }
 
 /** A saved voice configuration loadout */
@@ -155,6 +165,8 @@ export interface AppState {
   mewtatorModRoot: string | null;
   /** Auto-regenerate patch on any change (default: false) */
   autoSync: boolean;
+  /** Write optional mewvoice.emotes.v1 manifest for companion chat mods (default: true) */
+  emoteManifestEnabled: boolean;
   /** SHA-256 hash of last written patch file for dirty detection */
   lastPatchHash: string | null;
   /** IDs of base game voice packs that are muted (weight set to 0) */
@@ -172,6 +184,7 @@ export function createDefaultState(): AppState {
     packs: [],
     mewtatorModRoot: null,
     autoSync: false,
+    emoteManifestEnabled: true,
     lastPatchHash: null,
     mutedBasePacks: [],
     profiles: [],
@@ -207,6 +220,8 @@ export function migrateAppState(raw: unknown): AppState {
     packs,
     mewtatorModRoot: typeof raw.mewtatorModRoot === 'string' ? raw.mewtatorModRoot : null,
     autoSync: typeof raw.autoSync === 'boolean' ? raw.autoSync : false,
+    emoteManifestEnabled:
+      typeof raw.emoteManifestEnabled === 'boolean' ? raw.emoteManifestEnabled : true,
     lastPatchHash: typeof raw.lastPatchHash === 'string' ? raw.lastPatchHash : null,
     mutedBasePacks,
     profiles,

@@ -17,6 +17,7 @@ MewVoice Desktop manages a single Mewtator mod subfolder at `<mod_root>/MewVoice
 <mod_root>/MewVoice/
 ├── description.json              # Mewtator mod metadata
 ├── modinfo.gon                   # Required by Mewgenics 1.2+
+├── emotes.json                   # Optional chat/emote manifest (mewvoice.emotes.v1)
 ├── metadata_<pack_id>.json       # Persisted per-pack metadata for rescans
 ├── data/
 │   └── catgen.gon.patch          # Merged voice registrations (marker-managed)
@@ -138,4 +139,62 @@ voice_sets.append {
 - **Preview clips:** `GET /api/voicepacks/:packId/preview` returns a WAV preview clip and accepts optional `?action=<Action>` and bounded `?index=<N>` parameters so clients can play random or category-specific clips with cacheable per-clip keys.
 - **Version compatibility:** Desktop compares `metadata_<pack_id>.json`'s `tool_version` against its own version: newer major versions are refused; newer minor versions warn and allow install.
 - **Sorting & pagination:** `GET /api/voicepacks` supports `sort=newest|top|downloads`, `order=desc|asc`, `hasRecommended=true` (SQL-pushed for accurate totals and page sizes), and opaque keyset cursors (`?cursor=<token>` with `nextCursor`) while retaining `?offset=` backward compatibility.
+- **Local Pack Doctor audio check:** When MewVoice Desktop imports an external third-party ZIP that lacks `mewvoice.com` LUFS normalization metadata (`tool_version`, `lufs_target`, or `normalized_lufs`), it runs a local ITU-R BS.1770 K-weighted LUFS loudness, peak-clipping, and PCM WAV format check and surfaces non-blocking warnings on the installed pack card.
 - **Expired build cleanup:** Unpublished builds are served for 7 days and purged daily from both R2 and D1 via Worker cron (`0 4 * * *`), alongside expired OpenID replay nonces and expired download deduplication rows.
+
+---
+
+## 7. Optional In-Game Emote & Chat Hook Contract (`mewvoice.emotes.v1`)
+
+MewVoice packs remain **100% pure data** (no `.lua` files, no DLLs, no scripts in ZIPs). To let optional companion mods (such as in-game multiplayer Room Chat) play cat voice emotes cleanly without coupling to MewVoice internals, MewVoice Desktop can optionally write a declarative JSON manifest at `<mod_root>/MewVoice/emotes.json`.
+
+### Canonical Emote Tokens
+
+| Command | Alias(es) | Voice Action | Fallback Action | Label |
+| --- | --- | --- | --- | --- |
+| `/meow` | — | `Normal` | `Normal` | `Meow` |
+| `/purr` | — | `Purr` | `Normal` | `Purr` |
+| `/hiss` | — | `Hiss` | `Normal` | `Hiss` |
+| `/happy` | — | `Happy` | `Normal` | `Happy` |
+| `/angry` | — | `Angry` | `Normal` | `Angry` |
+| `/sad` | — | `Sad` | `Normal` | `Sad` |
+| `/hit` | `/ouch` | `Hit` | `Normal` | `Ouch` |
+| `/sing` | — | `Sing` | `Normal` | `Sing` |
+| `/rip` | `/death` | `Death` | `Normal` | `RIP` |
+
+### Manifest Format (`<mod_root>/MewVoice/emotes.json`)
+
+```json
+{
+  "schema": "mewvoice.emotes.v1",
+  "generated_by": "mewvoice-desktop",
+  "tool_version": "0.4.1",
+  "enabled": true,
+  "cooldown_ms": 1500,
+  "emotes": {
+    "meow": { "action": "Normal", "fallback": "Normal", "label": "Meow", "aliases": [] },
+    "purr": { "action": "Purr", "fallback": "Normal", "label": "Purr", "aliases": [] }
+  },
+  "packs": [
+    {
+      "id": "custom_cool_cat_abcd1234",
+      "name": "Cool Cat",
+      "gender": "male",
+      "weight": 2,
+      "gon": "audio/voices/custom_cool_cat_abcd1234.gon",
+      "audio_dir": "audio/voices/custom_cool_cat_abcd1234",
+      "clips": {
+        "Normal": ["normal1.wav", "normal2.wav"],
+        "Purr": ["purr1.wav"]
+      }
+    }
+  ]
+}
+```
+
+### Companion Mod Integration & Safety Rules
+
+1. **Pure-data discovery:** Check for `<mod_root>/MewVoice/emotes.json`, verify `schema === "mewvoice.emotes.v1"` and `enabled === true`, and ignore or fall back to vanilla audio if absent. Clicking **Restore Vanilla Voices** removes `emotes.json` automatically.
+2. **Wire-safe peer payload:** Broadcast only lightweight metadata over network chat (e.g. `{ "type": "emote", "emote": "purr", "pack_id": "custom_cool_cat_abcd1234", "seed": 42 }`). Never transmit raw audio or executable code over chat.
+3. **Deterministic fallback:** If the receiving peer has `pack_id` locally in `emotes.json`, select `clips[action][seed % len]` (falling back to `clips["Normal"]`); if the peer does not have `pack_id`, fall back cleanly to their own enabled MewVoice pack or the cat's vanilla voice set.
+4. **Path containment & rate limit:** Reject any `id` outside `^[A-Za-z0-9_-]{1,64}$` or any clip filename containing path separators, and enforce at least `cooldown_ms` (default `1500` ms) per sender to prevent audio spam.

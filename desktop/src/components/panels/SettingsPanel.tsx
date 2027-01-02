@@ -6,10 +6,12 @@ import { useState } from 'react';
 interface SettingsPanelProps {
   modRoot: string | null;
   autoSync: boolean;
+  emoteManifestEnabled?: boolean;
   gameRunning?: boolean;
   isRestoringVanilla?: boolean;
   onSetModRoot: (path: string | null) => void;
   onSetAutoSync: (enabled: boolean) => void;
+  onSetEmoteManifestEnabled?: (enabled: boolean) => void;
   onRestoreVanilla?: () => void;
   onScan: () => void;
 }
@@ -17,10 +19,12 @@ interface SettingsPanelProps {
 export default function SettingsPanel({
   modRoot,
   autoSync,
+  emoteManifestEnabled = true,
   gameRunning = false,
   isRestoringVanilla = false,
   onSetModRoot,
   onSetAutoSync,
+  onSetEmoteManifestEnabled,
   onRestoreVanilla,
   onScan,
 }: SettingsPanelProps) {
@@ -272,6 +276,40 @@ export default function SettingsPanel({
           </button>
         </div>
       </div>
+
+      {/* Chat emote manifest toggle */}
+      {onSetEmoteManifestEnabled && (
+        <div className="mb-6">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <label className="block text-sm font-medium text-mew-muted">
+                Chat Emote Manifest (<code className="font-mono text-xs">emotes.json</code>)
+              </label>
+              <p className="text-xs text-mew-muted/60 mt-0.5">
+                Export an optional pure-data <code className="font-mono">mewvoice.emotes.v1</code>{' '}
+                manifest so compatible in-game chat mods can trigger voice emotes
+                (<code className="font-mono">/meow</code>, <code className="font-mono">/purr</code>,{' '}
+                <code className="font-mono">/hiss</code>, etc.) from your active packs.
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Toggle Chat Emote Manifest"
+              onClick={() => onSetEmoteManifestEnabled(!emoteManifestEnabled)}
+              disabled={gameRunning}
+              className={`w-10 h-5 rounded-full relative transition-colors flex-shrink-0 disabled:opacity-50 ${
+                emoteManifestEnabled ? 'bg-mew-accent' : 'bg-mew-surface'
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
+                  emoteManifestEnabled ? 'left-5' : 'left-0.5'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Vanilla voice rollback */}
       {onRestoreVanilla && (

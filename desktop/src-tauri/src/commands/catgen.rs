@@ -153,22 +153,40 @@ pub fn restore_vanilla_voices(mod_root: String) -> Result<String, String> {
         .map_err(|e| format!("Failed to resolve mod root directory: {e}"))?;
 
     let mewvoice_dir = root.join("MewVoice");
-    let data_dir = mewvoice_dir.join("data");
-    for dir in [&mewvoice_dir, &data_dir] {
-        match fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(
-                        "Refusing to modify patch through symlinked directory".to_string(),
-                    );
-                }
-                if !meta.is_dir() {
-                    return Ok("already_clean".to_string());
-                }
+    match fs::symlink_metadata(&mewvoice_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to modify patch through symlinked directory".to_string());
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok("already_clean".to_string()),
-            Err(e) => return Err(format!("Failed to inspect patch directory: {e}")),
+            if !meta.is_dir() {
+                return Ok("already_clean".to_string());
+            }
         }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok("already_clean".to_string()),
+        Err(e) => return Err(format!("Failed to inspect patch directory: {e}")),
+    }
+
+    let canonical_mewvoice = fs::canonicalize(&mewvoice_dir)
+        .map_err(|e| format!("Failed to resolve MewVoice directory: {e}"))?;
+    if !canonical_mewvoice.starts_with(&canonical_root) {
+        return Err("MewVoice directory escapes mod root".to_string());
+    }
+
+    // Remove optional chat emote manifest if present so vanilla rollback leaves zero active hooks
+    crate::commands::emotes::remove_emote_manifest_if_present(&mewvoice_dir, &canonical_mewvoice)?;
+
+    let data_dir = mewvoice_dir.join("data");
+    match fs::symlink_metadata(&data_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to modify patch through symlinked directory".to_string());
+            }
+            if !meta.is_dir() {
+                return Ok("already_clean".to_string());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok("already_clean".to_string()),
+        Err(e) => return Err(format!("Failed to inspect patch directory: {e}")),
     }
 
     let canonical_data = fs::canonicalize(&data_dir)

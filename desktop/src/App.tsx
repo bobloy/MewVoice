@@ -63,6 +63,7 @@ function App() {
           onSetFrequency={app.setFrequency}
           onImport={app.importZip}
           onUninstall={app.uninstallPack}
+          onDiagnosePack={app.diagnosePackAudio}
           onScan={scanPacks}
           onOpenSettings={() => setActivePanel('settings')}
           patchDirty={showDirty}
@@ -100,10 +101,12 @@ function App() {
         <SettingsPanel
           modRoot={state.mewtatorModRoot}
           autoSync={state.autoSync}
+          emoteManifestEnabled={state.emoteManifestEnabled}
           gameRunning={app.gameRunning}
           isRestoringVanilla={app.isRestoringVanilla}
           onSetModRoot={app.setModRoot}
           onSetAutoSync={app.setAutoSync}
+          onSetEmoteManifestEnabled={app.setEmoteManifestEnabled}
           onRestoreVanilla={app.restoreVanillaVoices}
           onScan={scanPacks}
         />

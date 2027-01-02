@@ -15,6 +15,7 @@ interface InstalledPacksPanelProps {
   onSetFrequency: (packId: string, freq: number) => void;
   onImport: (zipPath: string) => void;
   onUninstall: (packId: string) => void;
+  onDiagnosePack?: (packId: string) => void;
   onScan: () => void;
   onOpenSettings?: () => void;
   patchDirty: boolean;
@@ -32,6 +33,7 @@ export default function InstalledPacksPanel({
   onSetFrequency,
   onImport,
   onUninstall,
+  onDiagnosePack,
   onScan,
   onOpenSettings,
   patchDirty,
@@ -278,6 +280,7 @@ export default function InstalledPacksPanel({
               onToggle={() => onToggle(pack.id)}
               onSetFrequency={(f) => onSetFrequency(pack.id, f)}
               onUninstall={() => onUninstall(pack.id)}
+              onDiagnose={onDiagnosePack ? () => onDiagnosePack(pack.id) : undefined}
             />
           ))}
         </div>
@@ -332,6 +335,7 @@ function PackRow({
   onToggle,
   onSetFrequency,
   onUninstall,
+  onDiagnose,
 }: {
   pack: InstalledVoicePack;
   isPlaying: boolean;
@@ -339,6 +343,7 @@ function PackRow({
   onToggle: () => void;
   onSetFrequency: (freq: number) => void;
   onUninstall: () => void;
+  onDiagnose?: () => void;
 }) {
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const totalClips = pack.clipCounts
@@ -396,21 +401,46 @@ function PackRow({
           )}
           <span className="text-mew-muted/40">{pack.folderName}</span>
         </div>
+        {pack.packDoctorWarnings && pack.packDoctorWarnings.length > 0 && (
+          <div
+            role="note"
+            className="mt-2 rounded border border-amber-600/40 bg-amber-900/20 px-2.5 py-1.5 text-xs text-amber-200 space-y-0.5"
+          >
+            <p className="font-medium text-amber-100">Pack Doctor Audio Check</p>
+            {pack.packDoctorWarnings.map((warning, idx) => (
+              <p key={idx} className="leading-snug">
+                • {warning}
+              </p>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Preview local clip */}
+      {/* Preview local clip & on-demand Pack Doctor check */}
       {!pack.isBasePack && (
-        <button
-          onClick={onPreview}
-          className={`px-2 py-1 text-xs rounded border flex-shrink-0 mt-1 transition-colors ${
-            isPlaying
-              ? 'bg-mew-accent text-white border-mew-accent'
-              : 'border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20'
-          }`}
-          title="Preview a clip from this pack"
-        >
-          {isPlaying ? 'Stop' : 'Preview'}
-        </button>
+        <div className="flex items-center gap-1.5 flex-shrink-0 mt-1">
+          <button
+            onClick={onPreview}
+            className={`px-2 py-1 text-xs rounded border transition-colors ${
+              isPlaying
+                ? 'bg-mew-accent text-white border-mew-accent'
+                : 'border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20'
+            }`}
+            title="Preview a clip from this pack"
+          >
+            {isPlaying ? 'Stop' : 'Preview'}
+          </button>
+          {onDiagnose && (
+            <button
+              type="button"
+              onClick={onDiagnose}
+              className="px-2 py-1 text-xs rounded border border-mew-highlight/50 text-mew-muted hover:text-mew-text hover:bg-mew-highlight/20 transition-colors"
+              title="Run Pack Doctor loudness and peak-clipping check on this pack's WAV files"
+            >
+              Check Audio
+            </button>
+          )}
+        </div>
       )}
 
       {/* Frequency */}

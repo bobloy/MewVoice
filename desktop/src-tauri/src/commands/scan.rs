@@ -106,10 +106,10 @@ pub fn scan_installed_packs(mod_root: String) -> Result<String, String> {
 
             let clip_counts = count_clips(&audio_dir);
 
-            let (name, author, gender, description) =
+            let (name, author, gender, description, pack_doctor_warnings) =
                 read_pack_metadata(&mewvoice_dir, &canonical_mewvoice, &folder_name);
 
-            let pack = serde_json::json!({
+            let mut pack = serde_json::json!({
                 "id": folder_name,
                 "name": if name.is_empty() { folder_name.clone() } else { name },
                 "folderName": folder_name,
@@ -123,6 +123,9 @@ pub fn scan_installed_packs(mod_root: String) -> Result<String, String> {
                 "installedAt": "",
                 "clipCounts": clip_counts,
             });
+            if !pack_doctor_warnings.is_empty() {
+                pack["packDoctorWarnings"] = serde_json::json!(pack_doctor_warnings);
+            }
 
             packs.push(pack);
         }
@@ -268,12 +271,13 @@ fn read_pack_metadata(
     mewvoice_dir: &Path,
     canonical_mewvoice: &Path,
     folder_name: &str,
-) -> (String, String, String, String) {
+) -> (String, String, String, String, Vec<String>) {
     let default_meta = (
         String::new(),
         String::new(),
         "male".to_string(),
         String::new(),
+        Vec::new(),
     );
     let meta_path = mewvoice_dir.join(format!("metadata_{}.json", folder_name));
 
@@ -322,7 +326,17 @@ fn read_pack_metadata(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        return (name, author, gender, description);
+        let warnings = parsed
+            .get("pack_doctor_warnings")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .take(16)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        return (name, author, gender, description, warnings);
     }
 
     default_meta
@@ -418,7 +432,7 @@ mod tests {
 
         let big = format!("{{\"name\":\"{}\"}}", "x".repeat(MAX_METADATA_BYTES as usize));
         fs::write(mew.join("metadata_big.json"), big).unwrap();
-        let (name, _, _, _) = read_pack_metadata(&mew, &canon, "big");
+        let (name, _, _, _, _) = read_pack_metadata(&mew, &canon, "big");
         assert!(name.is_empty());
 
         fs::remove_dir_all(&root).ok();

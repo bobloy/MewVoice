@@ -106,6 +106,59 @@ export async function restoreVanillaVoices(
   return tauriInvoke<RestoreVanillaResult>('restore_vanilla_voices', { modRoot });
 }
 
+// ── Local Pack Doctor & optional chat emote manifest ──
+
+export interface PackAudioReport {
+  analyzedWavClips: number;
+  skippedCompressedClips: number;
+  clippingClips: string[];
+  loudClips: string[];
+  quietClips: string[];
+  avgLufs: number | null;
+  maxPeakDbfs: number | null;
+  warnings: string[];
+}
+
+export async function diagnosePackAudio(
+  modRoot: string,
+  folderName: string,
+): Promise<PackAudioReport> {
+  if (!isTauri()) {
+    return {
+      analyzedWavClips: 0,
+      skippedCompressedClips: 0,
+      clippingClips: [],
+      loudClips: [],
+      quietClips: [],
+      avgLufs: null,
+      maxPeakDbfs: null,
+      warnings: [],
+    };
+  }
+  const json = await tauriInvoke<string>('diagnose_pack_audio', { modRoot, folderName });
+  return JSON.parse(json);
+}
+
+export interface EmotePackInput {
+  id: string;
+  name: string;
+  gender: 'male' | 'female';
+  frequency: number;
+}
+
+export async function writeEmoteManifest(
+  modRoot: string,
+  enabled: boolean,
+  packs: EmotePackInput[],
+): Promise<'written' | 'disabled'> {
+  if (!isTauri()) return enabled ? 'written' : 'disabled';
+  return tauriInvoke<'written' | 'disabled'>('write_emote_manifest', {
+    modRoot,
+    enabled,
+    packs,
+  });
+}
+
 // ── Pack installation ──
 
 export async function installPack(

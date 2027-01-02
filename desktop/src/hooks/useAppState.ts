@@ -3,6 +3,7 @@ import type { AppState, InstalledVoicePack } from '@/types/manager';
 import { createDefaultState, migrateAppState, sanitizeFrequency } from '@/types/manager';
 import type { VoiceProfile } from '@/types/manager';
 import { buildVoicePatch, mergeVoicePatch, hashPatchContent } from '@/lib/patchBuilder';
+import { buildEmotePackInputs } from '@/lib/emotes';
 import * as cmd from '@/lib/commands';
 
 export function useAppState() {
@@ -101,6 +102,25 @@ export function useAppState() {
   const setAutoSync = useCallback((enabled: boolean) => {
     setState((s) => ({ ...s, autoSync: enabled }));
   }, []);
+
+  const setEmoteManifestEnabled = useCallback(
+    (enabled: boolean) => {
+      setState((s) => ({ ...s, emoteManifestEnabled: enabled }));
+      if (state.mewtatorModRoot && !gameRunning) {
+        cmd
+          .writeEmoteManifest(
+            state.mewtatorModRoot,
+            enabled,
+            buildEmotePackInputs(state.packs),
+          )
+          .catch((e) => {
+            setError(String(e));
+            void refreshGameRunning();
+          });
+      }
+    },
+    [state.mewtatorModRoot, state.packs, gameRunning, refreshGameRunning],
+  );
 
   const addPack = useCallback((pack: InstalledVoicePack) => {
     setState((s) => ({
@@ -207,6 +227,11 @@ export function useAppState() {
       const existing = await cmd.readVoicePatch(state.mewtatorModRoot).catch(() => null);
       const merged = mergeVoicePatch(existing, managedContent);
       await cmd.writeVoicePatch(state.mewtatorModRoot, merged);
+      await cmd.writeEmoteManifest(
+        state.mewtatorModRoot,
+        state.emoteManifestEnabled,
+        buildEmotePackInputs(state.packs),
+      );
       const hash = await hashPatchContent(managedContent);
       setState((s) => ({ ...s, lastPatchHash: hash }));
       setPatchDirty(false);
@@ -215,7 +240,13 @@ export function useAppState() {
       setError(String(e));
       void refreshGameRunning();
     }
-  }, [state.mewtatorModRoot, state.packs, state.mutedBasePacks, refreshGameRunning]);
+  }, [
+    state.mewtatorModRoot,
+    state.packs,
+    state.mutedBasePacks,
+    state.emoteManifestEnabled,
+    refreshGameRunning,
+  ]);
 
   const restoreVanillaVoices = useCallback(async () => {
     if (!state.mewtatorModRoot) {
@@ -265,12 +296,59 @@ export function useAppState() {
         const pack = await cmd.installPack(zipPath, state.mewtatorModRoot);
         addPack(pack);
         setError(null);
+        if (pack.packDoctorWarnings && pack.packDoctorWarnings.length > 0) {
+          setStatusNotice(
+            `Pack Doctor flagged ${pack.packDoctorWarnings.length} audio warning${pack.packDoctorWarnings.length === 1 ? '' : 's'} on "${pack.name}". See the pack card for details.`,
+          );
+        }
       } catch (e) {
         setError(String(e));
         void refreshGameRunning();
       }
     },
     [state.mewtatorModRoot, addPack, refreshGameRunning],
+  );
+
+  const diagnosePackAudio = useCallback(
+    async (packId: string) => {
+      if (!state.mewtatorModRoot) return;
+      const pack = state.packs.find((p) => p.id === packId);
+      if (!pack) return;
+      try {
+        const report = await cmd.diagnosePackAudio(state.mewtatorModRoot, pack.folderName);
+        setState((s) => ({
+          ...s,
+          packs: s.packs.map((p) =>
+            p.id === packId
+              ? {
+                  ...p,
+                  packDoctorWarnings: report.warnings.length > 0 ? report.warnings : undefined,
+                }
+              : p,
+          ),
+        }));
+        setError(null);
+        if (report.warnings.length > 0) {
+          setStatusNotice(
+            `Pack Doctor flagged ${report.warnings.length} audio warning${report.warnings.length === 1 ? '' : 's'} on "${pack.name}".`,
+          );
+        } else if (report.analyzedWavClips > 0) {
+          const lufsPart = report.avgLufs !== null ? `avg ${report.avgLufs.toFixed(1)} LUFS` : 'checked';
+          const peakPart =
+            report.maxPeakDbfs !== null ? `, max peak ${report.maxPeakDbfs.toFixed(1)} dBFS` : '';
+          setStatusNotice(
+            `Pack Doctor: "${pack.name}" passed (${report.analyzedWavClips} WAV clip${report.analyzedWavClips === 1 ? '' : 's'}, ${lufsPart}${peakPart}).`,
+          );
+        } else {
+          setStatusNotice(
+            `Pack Doctor: "${pack.name}" has no uncompressed WAV clips to analyze.`,
+          );
+        }
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [state.mewtatorModRoot, state.packs],
   );
 
   const installPublishedPack = useCallback(
@@ -344,6 +422,7 @@ export function useAppState() {
     patchDirty,
     setModRoot,
     setAutoSync,
+    setEmoteManifestEnabled,
     addPack,
     removePack,
     togglePack,
@@ -355,6 +434,7 @@ export function useAppState() {
     regeneratePatch,
     restoreVanillaVoices,
     importZip,
+    diagnosePackAudio,
     installPublishedPack,
     uninstallPack,
     scanPacks,

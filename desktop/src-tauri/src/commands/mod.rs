@@ -1,4 +1,6 @@
+pub mod audio_check;
 pub mod catgen;
+pub mod emotes;
 pub mod install;
 pub mod paths;
 pub mod process;
